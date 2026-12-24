@@ -35,6 +35,7 @@ type App struct {
 	Secrets          *secretBox
 	ConnectionTester AccountConnectionTester
 	SyncService      *MailSyncService
+	SentChecker      SentFolderChecker
 	Analyzer         MailAnalyzer
 	Calendar         *CalendarClient
 	ScopedCalendar   ScopedCalendarService

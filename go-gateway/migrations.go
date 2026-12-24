@@ -31,6 +31,7 @@ var gatewayMigrations = []gatewayMigration{
 	{"durable jobs and transactional outbox", migrateDurableWork},
 	{"user experience settings and session device labels", migrateUserExperience},
 	{"stable instance and session identifiers", migrateSecurityReliability},
+	{"mail sync cursors, attachments, calendar reconciliation and dlq archive", migrateMailCalendarReliability},
 }
 
 const gatewayApplicationID = 0x41495347 // AISG

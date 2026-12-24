@@ -142,6 +142,10 @@ func (a *App) pruneDurableHistory(ctx context.Context) error {
 		)`, maxRetainedOrdinaryJobsPerOwner); err != nil {
 		return err
 	}
+	dlqCutoffMs := a.Jobs.now().Add(-defaultDLQRetention()).UnixMilli()
+	if _, err := archiveDeadJobs(ctx, a.Jobs.db, 0, dlqCutoffMs); err != nil {
+		return err
+	}
 	_, _ = a.Jobs.db.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
 	return nil
 }
@@ -364,7 +368,12 @@ func (a *App) runSend(ctx context.Context, j durableJob, store mailStore) jobOut
 	if err := verifyJobLease(ctx, a.Jobs.db); err != nil || ctx.Err() != nil {
 		return jobOutcome{code: "cancelled"}
 	}
-	p := mailPreview{MessageID: m.ID, AccountID: account.ID, Revision: m.Revision, From: account.Sender, To: to.Address, Subject: subject, Draft: m.Draft}
+	sentMsgID := m.SentMessageID
+	if sentMsgID == "" {
+		sentMsgID = generateOutgoingMessageID(account.Sender, j.OwnerID, m.ID, m.Revision)
+		_, _ = a.Jobs.db.ExecContext(ctx, `UPDATE messages SET sent_message_id=? WHERE owner_id=? AND id=? AND status='sending'`, sentMsgID, j.OwnerID, m.ID)
+	}
+	p := mailPreview{MessageID: m.ID, AccountID: account.ID, Revision: m.Revision, From: account.Sender, To: to.Address, Subject: subject, Draft: m.Draft, MessageIDHeader: sentMsgID}
 	// Once the transport is invoked, even a timeout or cancellation is uncertain.
 	if err = a.SendOwnedMail(ctx, account, p); err != nil {
 		return jobOutcome{code: "send_unknown", uncertain: true}

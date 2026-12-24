@@ -1,3 +1,223 @@
+/// Вложение письма из GET /api/emails/{uid}
+class EmailAttachment {
+  EmailAttachment({
+    required this.id,
+    required this.filename,
+    required this.contentType,
+    required this.sizeBytes,
+    this.sha256 = '',
+    this.disposition = 'attachment',
+    this.blockedReason = '',
+    this.downloadable = false,
+  });
+
+  factory EmailAttachment.fromJson(Map<String, dynamic> j) => EmailAttachment(
+    id: (j['id'] as num).toInt(),
+    filename: j['filename'] as String? ?? 'attachment',
+    contentType: j['content_type'] as String? ?? 'application/octet-stream',
+    sizeBytes: (j['size_bytes'] as num?)?.toInt() ?? 0,
+    sha256: j['sha256'] as String? ?? '',
+    disposition: j['disposition'] as String? ?? 'attachment',
+    blockedReason: j['blocked_reason'] as String? ?? '',
+    downloadable: j['downloadable'] as bool? ?? false,
+  );
+
+  final int id;
+  final String filename;
+  final String contentType;
+  final int sizeBytes;
+  final String sha256;
+  final String disposition;
+  final String blockedReason;
+  final bool downloadable;
+}
+
+class MailAuthResults {
+  MailAuthResults({
+    this.trusted = false,
+    this.source = 'none',
+    this.authServId = '',
+    this.spf = '',
+    this.dkim = '',
+    this.dmarc = '',
+    this.cryptographicallyVerified = false,
+    this.warning = '',
+  });
+
+  factory MailAuthResults.fromJson(Map<String, dynamic> j) => MailAuthResults(
+    trusted: j['trusted'] as bool? ?? false,
+    source: j['source'] as String? ?? 'none',
+    authServId: j['authserv_id'] as String? ?? '',
+    spf: j['spf'] as String? ?? '',
+    dkim: j['dkim'] as String? ?? '',
+    dmarc: j['dmarc'] as String? ?? '',
+    cryptographicallyVerified: j['cryptographically_verified'] as bool? ?? false,
+    warning: j['warning'] as String? ?? '',
+  );
+
+  final bool trusted;
+  final String source;
+  final String authServId;
+  final String spf;
+  final String dkim;
+  final String dmarc;
+  final bool cryptographicallyVerified;
+  final String warning;
+}
+
+class EmailCounts {
+  EmailCounts({
+    this.waiting = 0,
+    this.all = 0,
+    this.drafts = 0,
+    this.urgent = 0,
+    this.sent = 0,
+    this.spam = 0,
+    this.unread = 0,
+    this.sendUnknown = 0,
+    this.calendarUnknown = 0,
+  });
+
+  factory EmailCounts.fromJson(Map<String, dynamic> j) => EmailCounts(
+    waiting: (j['waiting'] as num?)?.toInt() ?? 0,
+    all: (j['all'] as num?)?.toInt() ?? 0,
+    drafts: (j['drafts'] as num?)?.toInt() ?? 0,
+    urgent: (j['urgent'] as num?)?.toInt() ?? 0,
+    sent: (j['sent'] as num?)?.toInt() ?? 0,
+    spam: (j['spam'] as num?)?.toInt() ?? 0,
+    unread: (j['unread'] as num?)?.toInt() ?? 0,
+    sendUnknown: (j['send_unknown'] as num?)?.toInt() ?? 0,
+    calendarUnknown: (j['calendar_unknown'] as num?)?.toInt() ?? 0,
+  );
+
+  final int waiting;
+  final int all;
+  final int drafts;
+  final int urgent;
+  final int sent;
+  final int spam;
+  final int unread;
+  final int sendUnknown;
+  final int calendarUnknown;
+}
+
+class EmailPage {
+  EmailPage({
+    required this.items,
+    this.nextCursor = '',
+    this.hasMore = false,
+    this.totalMatching = 0,
+    this.counts,
+  });
+
+  final List<Email> items;
+  final String nextCursor;
+  final bool hasMore;
+  final int totalMatching;
+  final EmailCounts? counts;
+}
+
+class SentCheckResult {
+  SentCheckResult({
+    this.checked = false,
+    this.supported = false,
+    this.found = false,
+    this.resolved = false,
+    this.folder = '',
+    this.detail = '',
+    this.message,
+  });
+
+  factory SentCheckResult.fromJson(Map<String, dynamic> j) => SentCheckResult(
+    checked: j['checked'] as bool? ?? false,
+    supported: j['supported'] as bool? ?? false,
+    found: j['found'] as bool? ?? false,
+    resolved: j['resolved'] as bool? ?? false,
+    folder: j['folder'] as String? ?? '',
+    detail: j['detail'] as String? ?? '',
+    message: j['message'] is Map<String, dynamic>
+        ? Email.fromJson(j['message'] as Map<String, dynamic>)
+        : null,
+  );
+
+  final bool checked;
+  final bool supported;
+  final bool found;
+  final bool resolved;
+  final String folder;
+  final String detail;
+  final Email? message;
+}
+
+class CalendarReconcileResult {
+  CalendarReconcileResult({
+    this.verified = false,
+    this.found = false,
+    this.resolved = false,
+    this.nextHint = '',
+    this.event,
+    this.message,
+  });
+
+  factory CalendarReconcileResult.fromJson(Map<String, dynamic> j) =>
+      CalendarReconcileResult(
+        verified: j['verified'] as bool? ?? false,
+        found: j['found'] as bool? ?? false,
+        resolved: j['resolved'] as bool? ?? false,
+        nextHint: j['next_hint'] as String? ?? '',
+        event: j['event'] is Map<String, dynamic>
+            ? CalendarEvent.fromJson(j['event'] as Map<String, dynamic>)
+            : null,
+        message: j['message'] is Map<String, dynamic>
+            ? Email.fromJson(j['message'] as Map<String, dynamic>)
+            : null,
+      );
+
+  final bool verified;
+  final bool found;
+  final bool resolved;
+  final String nextHint;
+  final CalendarEvent? event;
+  final Email? message;
+}
+
+class CalendarUnknownOp {
+  CalendarUnknownOp({
+    required this.id,
+    required this.operation,
+    this.eventId = '',
+    this.title = '',
+    this.startRfc3339 = '',
+    this.endRfc3339 = '',
+    this.status = 'unknown',
+    this.lastErrorCode = '',
+    this.revision = 1,
+  });
+
+  factory CalendarUnknownOp.fromJson(Map<String, dynamic> j) =>
+      CalendarUnknownOp(
+        id: (j['id'] as num).toInt(),
+        operation: j['operation'] as String? ?? '',
+        eventId: j['event_id'] as String? ?? '',
+        title: j['title'] as String? ?? '',
+        startRfc3339: j['start_rfc3339'] as String? ?? '',
+        endRfc3339: j['end_rfc3339'] as String? ?? '',
+        status: j['status'] as String? ?? 'unknown',
+        lastErrorCode: j['last_error_code'] as String? ?? '',
+        revision: (j['revision'] as num?)?.toInt() ?? 1,
+      );
+
+  final int id;
+  final String operation;
+  final String eventId;
+  final String title;
+  final String startRfc3339;
+  final String endRfc3339;
+  final String status;
+  final String lastErrorCode;
+  final int revision;
+}
+
 /// Письмо — ровно то, что отдаёт GET /api/emails/{uid}
 class Email {
   Email({
@@ -21,6 +241,11 @@ class Email {
     required this.calendarNote,
     required this.calendarEventId,
     this.calendarStatus = '',
+    this.isUnread = false,
+    this.remoteDeleted = false,
+    this.attachmentCount = 0,
+    this.attachments = const [],
+    this.authResults,
   });
 
   factory Email.fromJson(Map<String, dynamic> j) => Email(
@@ -44,6 +269,16 @@ class Email {
     calendarNote: j['calendar_note'] as String? ?? '',
     calendarEventId: j['calendar_event_id'] as String? ?? '',
     calendarStatus: j['calendar_status'] as String? ?? '',
+    isUnread: j['is_unread'] as bool? ?? false,
+    remoteDeleted: j['remote_deleted'] as bool? ?? false,
+    attachmentCount: (j['attachment_count'] as num?)?.toInt() ?? 0,
+    attachments: ((j['attachments'] as List?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(EmailAttachment.fromJson)
+        .toList(),
+    authResults: j['auth_results'] is Map<String, dynamic>
+        ? MailAuthResults.fromJson(j['auth_results'] as Map<String, dynamic>)
+        : null,
   );
 
   final int uid;
@@ -66,10 +301,21 @@ class Email {
   final String calendarNote;
   final String calendarEventId;
   final String calendarStatus;
+  final bool isUnread;
+  final bool remoteDeleted;
+  final int attachmentCount;
+  final List<EmailAttachment> attachments;
+  final MailAuthResults? authResults;
 
-  /// Ход за владельцем: письмо ждёт решения или черновик ждёт отправки
+  /// Ход за владельцем: письмо ждёт решения, черновик ждёт отправки или требуется сверка
   bool get needsDecision =>
-      const {'pending', 'draft_ready', 'draft_failed'}.contains(status);
+      const {
+        'pending',
+        'draft_ready',
+        'draft_failed',
+        'send_unknown',
+      }.contains(status) ||
+      calendarStatus == 'unknown';
 
   /// Сервер сейчас что-то делает — экран письма сам перечитывает его, пока статус не сменится
   bool get busy => status == 'drafting' || status == 'sending';
@@ -389,6 +635,10 @@ class MailAccount {
     this.smtpUsername = '',
     this.hasSmtpPassword = false,
     this.folder = 'INBOX',
+    this.syncMode = 'all',
+    this.initialBackfillDays = 14,
+    this.sentFolder = '',
+    this.trustedAuthHosts = '',
     this.syncIntervalSeconds = 120,
     this.maxPerSync = 20,
     this.configRevision = 1,
@@ -412,6 +662,10 @@ class MailAccount {
     smtpUsername: j['smtp_username'] as String? ?? '',
     hasSmtpPassword: j['has_smtp_password'] as bool? ?? false,
     folder: j['folder'] as String? ?? 'INBOX',
+    syncMode: j['sync_mode'] as String? ?? 'all',
+    initialBackfillDays: (j['initial_backfill_days'] as num?)?.toInt() ?? 14,
+    sentFolder: j['sent_folder'] as String? ?? '',
+    trustedAuthHosts: j['trusted_auth_hosts'] as String? ?? '',
     syncIntervalSeconds: (j['sync_interval_seconds'] as num?)?.toInt() ?? 120,
     maxPerSync: (j['max_per_sync'] as num?)?.toInt() ?? 20,
     configRevision: (j['config_revision'] as num?)?.toInt() ?? 1,
@@ -436,6 +690,10 @@ class MailAccount {
   final String smtpUsername;
   final bool hasSmtpPassword;
   final String folder;
+  final String syncMode;
+  final int initialBackfillDays;
+  final String sentFolder;
+  final String trustedAuthHosts;
   final int syncIntervalSeconds;
   final int maxPerSync;
   final int configRevision;

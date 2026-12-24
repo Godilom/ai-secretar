@@ -49,6 +49,10 @@ class EmailsScreen extends StatefulWidget {
 class _EmailsScreenState extends State<EmailsScreen> {
   final _search = TextEditingController();
   List<Email> _emails = [];
+  EmailCounts? _serverCounts;
+  String _nextCursor = '';
+  bool _hasMore = false;
+  bool _loadingMore = false;
   _MailCategory _category = _MailCategory.waiting;
   int? _accountFilter;
   bool _loading = true;
@@ -154,25 +158,84 @@ class _EmailsScreenState extends State<EmailsScreen> {
     _reloadSoon = Timer(const Duration(milliseconds: 250), _load);
   }
 
+  String get _categoryParam => switch (_category) {
+    _MailCategory.waiting => 'waiting',
+    _MailCategory.all => 'all',
+    _MailCategory.drafts => 'drafts',
+    _MailCategory.urgent => 'urgent',
+    _MailCategory.sent => 'sent',
+    _MailCategory.spam => 'spam',
+  };
+
+  void _selectCategory(_MailCategory next) {
+    if (_category == next) return;
+    setState(() {
+      _category = next;
+      _nextCursor = '';
+      _hasMore = false;
+    });
+    _load();
+  }
+
   Future<void> _load() async {
     if (!mounted) return;
     final request = ++_request;
     try {
-      final emails = await widget.api.emails(
+      final page = await widget.api.emailPage(
+        limit: 40,
+        category: _categoryParam,
         accountId: _accountFilter,
         query: _search.text.trim(),
       );
+      final counts =
+          page.counts ??
+          await widget.api.emailCounts(accountId: _accountFilter);
       if (!mounted || request != _request) return;
-      final waiting = emails.where((e) => e.needsDecision).length;
+      final waiting =
+          counts?.waiting ?? page.items.where((e) => e.needsDecision).length;
       widget.onWaitingChanged?.call(waiting);
       setState(() {
-        _emails = emails;
+        _emails = page.items;
+        _serverCounts = counts;
+        _nextCursor = page.nextCursor;
+        _hasMore = page.hasMore;
         _error = null;
       });
     } on ApiException catch (e) {
       if (mounted && request == _request) setState(() => _error = e.message);
     } finally {
       if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _loadMore() async {
+    if (_loadingMore || !_hasMore || _nextCursor.isEmpty || !mounted) return;
+    final request = _request;
+    setState(() => _loadingMore = true);
+    try {
+      final page = await widget.api.emailPage(
+        limit: 40,
+        category: _categoryParam,
+        accountId: _accountFilter,
+        query: _search.text.trim(),
+        cursor: _nextCursor,
+      );
+      if (!mounted || request != _request) return;
+      final seen = <int>{for (final e in _emails) e.uid};
+      final merged = [..._emails];
+      for (final item in page.items) {
+        if (seen.add(item.uid)) merged.add(item);
+      }
+      setState(() {
+        _emails = merged;
+        _nextCursor = page.nextCursor;
+        _hasMore = page.hasMore;
+        _error = null;
+      });
+    } on ApiException catch (e) {
+      if (mounted && request == _request) setState(() => _error = e.message);
+    } finally {
+      if (mounted) setState(() => _loadingMore = false);
     }
   }
 
@@ -299,8 +362,11 @@ class _EmailsScreenState extends State<EmailsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final waiting = _emails.where((e) => e.needsDecision).length;
-    final drafts = _emails.where((e) => e.hasDraft).length;
+    final waiting =
+        _serverCounts?.waiting ?? _emails.where((e) => e.needsDecision).length;
+    final drafts =
+        _serverCounts?.drafts ?? _emails.where((e) => e.hasDraft).length;
+    final urgent = _serverCounts?.urgent ?? 0;
     final shown = _shown;
     final activeAccounts = widget.accounts.where((a) => !a.archived).toList();
     final wide = MediaQuery.sizeOf(context).width >= 840;
@@ -398,15 +464,17 @@ class _EmailsScreenState extends State<EmailsScreen> {
                 ChoiceChip(
                   label: Text('${_s.t("Ждут решения", "Waiting")} ($waiting)'),
                   selected: _category == _MailCategory.waiting,
-                  onSelected: (_) =>
-                      setState(() => _category = _MailCategory.waiting),
+                  onSelected: (_) => _selectCategory(_MailCategory.waiting),
                 ),
                 const SizedBox(width: 8),
                 ChoiceChip(
-                  label: Text(_s.t('Все', 'All')),
+                  label: Text(
+                    _serverCounts != null
+                        ? '${_s.t("Все", "All")} (${_serverCounts!.all})'
+                        : _s.t('Все', 'All'),
+                  ),
                   selected: _category == _MailCategory.all,
-                  onSelected: (_) =>
-                      setState(() => _category = _MailCategory.all),
+                  onSelected: (_) => _selectCategory(_MailCategory.all),
                 ),
                 const SizedBox(width: 8),
                 ChoiceChip(
@@ -416,29 +484,29 @@ class _EmailsScreenState extends State<EmailsScreen> {
                         : _s.t('Черновики', 'Drafts'),
                   ),
                   selected: _category == _MailCategory.drafts,
-                  onSelected: (_) =>
-                      setState(() => _category = _MailCategory.drafts),
+                  onSelected: (_) => _selectCategory(_MailCategory.drafts),
                 ),
                 const SizedBox(width: 8),
                 ChoiceChip(
-                  label: Text(_s.t('Срочные', 'Urgent')),
+                  label: Text(
+                    urgent > 0
+                        ? '${_s.t("Срочные", "Urgent")} ($urgent)'
+                        : _s.t('Срочные', 'Urgent'),
+                  ),
                   selected: _category == _MailCategory.urgent,
-                  onSelected: (_) =>
-                      setState(() => _category = _MailCategory.urgent),
+                  onSelected: (_) => _selectCategory(_MailCategory.urgent),
                 ),
                 const SizedBox(width: 8),
                 ChoiceChip(
                   label: Text(_s.t('Отправленные', 'Sent')),
                   selected: _category == _MailCategory.sent,
-                  onSelected: (_) =>
-                      setState(() => _category = _MailCategory.sent),
+                  onSelected: (_) => _selectCategory(_MailCategory.sent),
                 ),
                 const SizedBox(width: 8),
                 ChoiceChip(
                   label: Text(_s.t('Спам', 'Spam')),
                   selected: _category == _MailCategory.spam,
-                  onSelected: (_) =>
-                      setState(() => _category = _MailCategory.spam),
+                  onSelected: (_) => _selectCategory(_MailCategory.spam),
                 ),
               ],
             ),
@@ -461,17 +529,45 @@ class _EmailsScreenState extends State<EmailsScreen> {
                         ? ListView(children: [_empty()])
                         : ListView.separated(
                             padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
-                            itemCount: shown.length,
+                            itemCount: shown.length + (_hasMore ? 1 : 0),
                             separatorBuilder: (_, _) =>
                                 const SizedBox(height: 8),
-                            itemBuilder: (_, i) => _EmailCard(
-                              email: shown[i],
-                              accountLabel: activeAccounts.length > 1
-                                  ? _accountLabel(shown[i].accountId)
-                                  : '',
-                              isEn: _s.isEn,
-                              onTap: () => _open(shown[i]),
-                            ),
+                            itemBuilder: (_, i) {
+                              if (i == shown.length) {
+                                return Center(
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 8,
+                                    ),
+                                    child: OutlinedButton.icon(
+                                      onPressed: _loadingMore
+                                          ? null
+                                          : _loadMore,
+                                      icon: _loadingMore
+                                          ? const SizedBox(
+                                              width: 14,
+                                              height: 14,
+                                              child: CircularProgressIndicator(
+                                                strokeWidth: 2,
+                                              ),
+                                            )
+                                          : const Icon(Icons.expand_more),
+                                      label: Text(
+                                        _s.t('Загрузить ещё', 'Load more'),
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              }
+                              return _EmailCard(
+                                email: shown[i],
+                                accountLabel: activeAccounts.length > 1
+                                    ? _accountLabel(shown[i].accountId)
+                                    : '',
+                                isEn: _s.isEn,
+                                onTap: () => _open(shown[i]),
+                              );
+                            },
                           ),
                   ),
           ),
@@ -633,6 +729,23 @@ class _EmailCard extends StatelessWidget {
                               size: 11,
                               color: s.onPrimaryContainer,
                             ),
+                          ),
+                        if (e.attachmentCount > 0)
+                          Pill(
+                            label: '${e.attachmentCount}',
+                            bg: s.surfaceContainerHighest,
+                            fg: s.onSurfaceVariant,
+                            leading: Icon(
+                              Icons.attach_file,
+                              size: 11,
+                              color: s.onSurfaceVariant,
+                            ),
+                          ),
+                        if (e.calendarStatus == 'unknown')
+                          Pill(
+                            label: isEn ? 'Calendar?' : 'Календарь?',
+                            bg: statusColors(context, 'error').$1,
+                            fg: statusColors(context, 'error').$2,
                           ),
                         if (accountLabel.isNotEmpty)
                           Pill(

@@ -28,6 +28,7 @@ class CalendarScreen extends StatefulWidget {
 
 class _CalendarScreenState extends State<CalendarScreen> {
   List<CalendarEvent>? _events;
+  List<CalendarUnknownOp> _unknownOps = const [];
   String? _error;
   int _rangeDays = 7;
   final _search = TextEditingController();
@@ -63,9 +64,11 @@ class _CalendarScreenState extends State<CalendarScreen> {
               from: _isoDate(now),
               to: _isoDate(now.add(Duration(days: _rangeDays))),
             );
+      final unknownOps = await widget.api.unknownCalendarOps();
       if (mounted) {
         setState(() {
           _events = events;
+          _unknownOps = unknownOps;
           _error = null;
         });
       }
@@ -85,6 +88,25 @@ class _CalendarScreenState extends State<CalendarScreen> {
       ),
     );
     if (saved == true) _load();
+  }
+
+  Future<void> _reconcileOp(CalendarUnknownOp op, String action, {bool apply = false}) async {
+    try {
+      await widget.api.reconcileCalendarOp(op.id, op.revision, action, apply: apply);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            _s.t('Операция календаря сверена', 'Calendar operation reconciled'),
+          ),
+        ),
+      );
+      _load();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(e.message)));
+    }
   }
 
   Future<void> _deleteEvent(CalendarEvent ev) async {
@@ -242,6 +264,46 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 onAction: _load,
               ),
             ),
+          if (_unknownOps.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
+              child: SectionCard(
+                icon: Icons.warning_amber_rounded,
+                title: _s.t(
+                  'Неподтверждённые операции календаря (${_unknownOps.length})',
+                  'Uncertain calendar operations (${_unknownOps.length})',
+                ),
+                child: Column(
+                  children: [
+                    for (final op in _unknownOps)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '${op.operation}: ${op.title.isEmpty ? op.eventId : op.title}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: () =>
+                                  _reconcileOp(op, 'verify', apply: true),
+                              child: Text(_s.t('Проверить', 'Verify')),
+                            ),
+                            TextButton(
+                              onPressed: () =>
+                                  _reconcileOp(op, 'confirm_not_applied'),
+                              child: Text(_s.t('Сбросить', 'Reset')),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
           Expanded(child: list),
         ],
       );
@@ -319,11 +381,15 @@ class _EventCard extends StatelessWidget {
   final VoidCallback? onDelete;
 
   static String _time(String s) => s.length >= 16 ? s.substring(11, 16) : s;
+  static String _day(String s) => s.length >= 10 ? s.substring(0, 10) : '';
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final s = theme.colorScheme;
+    final startDay = _day(event.start);
+    final endDay = _day(event.end);
+    final isMultiDay = startDay.isNotEmpty && endDay.isNotEmpty && startDay != endDay;
     return Card(
       child: IntrinsicHeight(
         child: Row(
@@ -372,6 +438,14 @@ class _EventCard extends StatelessWidget {
                         fontWeight: FontWeight.w600,
                       ),
                     ),
+                    if (isMultiDay) ...[
+                      const SizedBox(height: 4),
+                      Pill(
+                        label: '$startDay → $endDay',
+                        bg: s.secondaryContainer,
+                        fg: s.onSecondaryContainer,
+                      ),
+                    ],
                     if (event.description.isNotEmpty) ...[
                       const SizedBox(height: 2),
                       Text(
@@ -430,6 +504,14 @@ class _CalendarEventDialogState extends State<_CalendarEventDialog> {
         ? widget.existing!.start.substring(0, 10)
         : _todayIso(),
   );
+  late final _endDate = TextEditingController(
+    text: widget.existing != null && widget.existing!.end.length >= 10
+        ? widget.existing!.end.substring(0, 10)
+        : (widget.existing != null && widget.existing!.start.length >= 10
+              ? widget.existing!.start.substring(0, 10)
+              : _todayIso()),
+  );
+  bool _endDateTouched = false;
   late final _startTime = TextEditingController(
     text: widget.existing != null && widget.existing!.start.length >= 16
         ? widget.existing!.start.substring(11, 16)
@@ -453,7 +535,10 @@ class _CalendarEventDialogState extends State<_CalendarEventDialog> {
   @override
   void initState() {
     super.initState();
-    for (final field in [_date, _startTime, _endTime]) {
+    _date.addListener(() {
+      if (!_endDateTouched) _endDate.text = _date.text;
+    });
+    for (final field in [_date, _endDate, _startTime, _endTime]) {
       field.addListener(() {
         setState(() {
           _allowConflicts = false;
@@ -473,6 +558,7 @@ class _CalendarEventDialogState extends State<_CalendarEventDialog> {
   void dispose() {
     _title.dispose();
     _date.dispose();
+    _endDate.dispose();
     _startTime.dispose();
     _endTime.dispose();
     _desc.dispose();
@@ -480,7 +566,7 @@ class _CalendarEventDialogState extends State<_CalendarEventDialog> {
   }
 
   String get _fullStart => '${_date.text.trim()} ${_startTime.text.trim()}';
-  String get _fullEnd => '${_date.text.trim()} ${_endTime.text.trim()}';
+  String get _fullEnd => '${_endDate.text.trim().isEmpty ? _date.text.trim() : _endDate.text.trim()} ${_endTime.text.trim()}';
 
   Future<void> _checkConflictsAndSlots() async {
     setState(() {
@@ -584,11 +670,27 @@ class _CalendarEventDialogState extends State<_CalendarEventDialog> {
                 ),
               ),
               const SizedBox(height: 10),
-              TextField(
-                controller: _date,
-                decoration: InputDecoration(
-                  labelText: s.t('Дата (ГГГГ-ММ-ДД)', 'Date (YYYY-MM-DD)'),
-                ),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _date,
+                      decoration: InputDecoration(
+                        labelText: s.t('Дата начала', 'Start date'),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: _endDate,
+                      onChanged: (_) => _endDateTouched = true,
+                      decoration: InputDecoration(
+                        labelText: s.t('Дата окончания', 'End date'),
+                      ),
+                    ),
+                  ),
+                ],
               ),
               const SizedBox(height: 10),
               Row(

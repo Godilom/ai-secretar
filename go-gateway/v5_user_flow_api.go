@@ -18,7 +18,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-const appVersion = "0.5.2"
+const appVersion = "0.5.3"
 
 func sanitizeDeviceLabel(raw, userAgent string) string {
 	label := strings.TrimSpace(cleanText(raw))
@@ -336,6 +336,7 @@ func (api *mailAPI) purgeAccount(w http.ResponseWriter, r *http.Request) {
 	// Clean dependent rows in foreign-key order strictly scoped to (owner_id, account_id).
 	for _, q := range []string{
 		`DELETE FROM durable_jobs WHERE owner_id=? AND account_id=?`,
+		`DELETE FROM durable_jobs_archive WHERE owner_id=? AND account_id=?`,
 		`DELETE FROM message_calendar_links WHERE owner_id=? AND message_id IN (SELECT id FROM messages WHERE owner_id=? AND account_id=?)`,
 		`DELETE FROM mail_receipts WHERE owner_id=? AND account_id=?`,
 		`DELETE FROM messages WHERE owner_id=? AND account_id=?`,
@@ -362,14 +363,115 @@ func (api *mailAPI) purgeAccount(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (api *mailAPI) sentFolderChecker() SentFolderChecker {
+	if api.app == nil {
+		return nil
+	}
+	if api.app.SentChecker != nil {
+		return api.app.SentChecker
+	}
+	if api.app.SyncService != nil && api.app.SyncService.fetcher != nil {
+		if checker, ok := api.app.SyncService.fetcher.(SentFolderChecker); ok {
+			return checker
+		}
+	}
+	return nil
+}
+
 func (api *mailAPI) reconcileMessage(w http.ResponseWriter, r *http.Request, store mailStore, message scopedMessage) {
 	var in struct {
 		ExpectedRevision int64  `json:"expected_revision"`
 		Resolution       string `json:"resolution"`
+		Action           string `json:"action"` // optional "check_sent"
+		Apply            bool   `json:"apply"`  // for action=="check_sent": auto-resolve to sent when found
 	}
 	if !decodeMailInput(w, r, &in) {
 		return
 	}
+	if strings.EqualFold(strings.TrimSpace(in.Action), "check_sent") {
+		if in.ExpectedRevision != message.Revision {
+			writeError(w, 409, "stale revision")
+			return
+		}
+		if message.Status != "send_unknown" {
+			writeActionError(w, ErrWrongStatus{message.Status})
+			return
+		}
+		checker := api.sentFolderChecker()
+		if checker == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"checked":   true,
+				"supported": false,
+				"found":     false,
+				"resolved":  false,
+				"detail":    "проверка папки «Отправленные» недоступна (IMAP-транспорт не включён); проверьте ящик вручную",
+				"message":   message,
+			})
+			return
+		}
+		account, err := store.account(r.Context(), message.AccountID)
+		if err != nil {
+			writeActionError(w, err)
+			return
+		}
+		password, err := api.secretStore().get(r.Context(), store.ownerID, account.ID, secretKindIMAPPassword)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"checked":   true,
+				"supported": false,
+				"found":     false,
+				"resolved":  false,
+				"detail":    "нет сохранённого IMAP-пароля для проверки папки «Отправленные»",
+				"message":   message,
+			})
+			return
+		}
+		subject := message.Subject
+		if !strings.HasPrefix(strings.ToLower(subject), "re:") {
+			subject = "Re: " + subject
+		}
+		outcome, err := checker.CheckSentMessage(r.Context(), account, password, message.SentMessageID, message.From, subject, message.ReceivedAt)
+		if err != nil {
+			_, safeMsg := classifySafeMailError(err)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"error":     safeMsg,
+				"code":      "sent_check_failed",
+				"supported": outcome.Supported,
+			})
+			return
+		}
+		if outcome.Found && in.Apply {
+			updated, uerr := store.update(r.Context(), message.ID, message.Revision, "status=?", []any{"sent"}, "send_unknown")
+			if uerr != nil {
+				writeActionError(w, uerr)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"checked":     true,
+				"supported":   outcome.Supported,
+				"found":       true,
+				"resolved":    true,
+				"folder":      outcome.Folder,
+				"matched_uid": outcome.MatchedUID,
+				"detail":      outcome.Detail,
+				"message":     updated,
+			})
+			return
+		}
+		// Never auto-resend when not found: return evidence so the owner decides explicitly.
+		writeJSON(w, http.StatusOK, map[string]any{
+			"checked":     true,
+			"supported":   outcome.Supported,
+			"found":       outcome.Found,
+			"resolved":    false,
+			"folder":      outcome.Folder,
+			"matched_uid": outcome.MatchedUID,
+			"detail":      outcome.Detail,
+			"message":     message,
+		})
+		return
+	}
+
 	target := strings.TrimSpace(in.Resolution)
 	if target != "sent" && target != "draft_ready" {
 		writeError(w, http.StatusBadRequest, "resolution должен быть sent или draft_ready")

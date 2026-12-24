@@ -524,6 +524,16 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
   late final _folder = TextEditingController(
     text: widget.existing?.folder ?? 'INBOX',
   );
+  late final _sentFolder = TextEditingController(
+    text: widget.existing?.sentFolder ?? '',
+  );
+  late final _backfillDays = TextEditingController(
+    text: (widget.existing?.initialBackfillDays ?? 14).toString(),
+  );
+  late final _trustedAuthHosts = TextEditingController(
+    text: widget.existing?.trustedAuthHosts ?? '',
+  );
+  late String _syncMode = widget.existing?.syncMode ?? 'all';
   late final _interval = TextEditingController(
     text: (widget.existing?.syncIntervalSeconds ?? widget.defaultInterval)
         .toString(),
@@ -546,6 +556,9 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
     _smtpUser.dispose();
     _smtpPass.dispose();
     _folder.dispose();
+    _sentFolder.dispose();
+    _backfillDays.dispose();
+    _trustedAuthHosts.dispose();
     _interval.dispose();
     super.dispose();
   }
@@ -591,6 +604,11 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
         if (widget.existing != null && _clearSmtpPass)
           'clear_smtp_password': true,
         'folder': _folder.text.trim().isEmpty ? 'INBOX' : _folder.text.trim(),
+        'sync_mode': _syncMode,
+        'initial_backfill_days':
+            (int.tryParse(_backfillDays.text.trim()) ?? 14).clamp(1, 365),
+        'sent_folder': _sentFolder.text.trim(),
+        'trusted_auth_hosts': _trustedAuthHosts.text.trim(),
         'sync_interval_seconds': interval,
       };
       if (widget.existing == null) {
@@ -791,6 +809,77 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
                         labelText: s.t('Интервал (сек)', 'Interval (sec)'),
                       ),
                       keyboardType: TextInputType.number,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    flex: 2,
+                    child: DropdownButtonFormField<String>(
+                      initialValue: _syncMode == 'unseen_only'
+                          ? 'unseen_only'
+                          : 'all',
+                      decoration: InputDecoration(
+                        labelText: s.t('Режим синхронизации', 'Sync mode'),
+                      ),
+                      items: [
+                        DropdownMenuItem(
+                          value: 'all',
+                          child: Text(
+                            s.t('История + инкремент', 'History + incremental'),
+                          ),
+                        ),
+                        DropdownMenuItem(
+                          value: 'unseen_only',
+                          child: Text(
+                            s.t('Только непрочитанные', 'Unseen only'),
+                          ),
+                        ),
+                      ],
+                      onChanged: (v) => setState(() => _syncMode = v ?? 'all'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: _backfillDays,
+                      decoration: InputDecoration(
+                        labelText: s.t('Глубина (дн)', 'Backfill (d)'),
+                      ),
+                      keyboardType: TextInputType.number,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _sentFolder,
+                      decoration: InputDecoration(
+                        labelText: s.t(
+                          'Папка «Отправленные»',
+                          'Sent folder (optional)',
+                        ),
+                        hintText: 'Sent',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: _trustedAuthHosts,
+                      decoration: InputDecoration(
+                        labelText: s.t(
+                          'Доверенные MX-хосты',
+                          'Trusted auth hosts',
+                        ),
+                        hintText: 'mx.example.com',
+                      ),
                     ),
                   ),
                 ],

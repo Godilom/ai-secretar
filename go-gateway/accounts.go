@@ -61,6 +61,10 @@ type createAccountInput struct {
 	SMTPUsername        string `json:"smtp_username"`
 	SMTPPassword        string `json:"smtp_password"`
 	Folder              string `json:"folder"`
+	SyncMode            string `json:"sync_mode"`
+	InitialBackfillDays *int   `json:"initial_backfill_days"`
+	SentFolder          string `json:"sent_folder"`
+	TrustedAuthHosts    string `json:"trusted_auth_hosts"`
 	SyncIntervalSeconds *int   `json:"sync_interval_seconds"`
 	MaxPerSync          *int   `json:"max_per_sync"`
 }
@@ -81,6 +85,10 @@ type updateAccountInput struct {
 	SMTPPassword        *string `json:"smtp_password"`
 	ClearSMTPPassword   bool    `json:"clear_smtp_password"`
 	Folder              *string `json:"folder"`
+	SyncMode            *string `json:"sync_mode"`
+	InitialBackfillDays *int    `json:"initial_backfill_days"`
+	SentFolder          *string `json:"sent_folder"`
+	TrustedAuthHosts    *string `json:"trusted_auth_hosts"`
 	SyncIntervalSeconds *int    `json:"sync_interval_seconds"`
 	MaxPerSync          *int    `json:"max_per_sync"`
 }
@@ -187,6 +195,32 @@ func (api *mailAPI) createAccount(w http.ResponseWriter, r *http.Request) {
 		displayName = sender
 	}
 	folder, err := normalizeFolder(in.Folder)
+	if err != nil {
+		writeActionError(w, err)
+		return
+	}
+	syncMode, err := normalizeSyncMode(in.SyncMode)
+	if err != nil {
+		writeActionError(w, err)
+		return
+	}
+	backfillDays := 30
+	if in.InitialBackfillDays != nil {
+		backfillDays, err = normalizeBackfillDays(*in.InitialBackfillDays)
+		if err != nil {
+			writeActionError(w, err)
+			return
+		}
+	}
+	sentFolder := ""
+	if strings.TrimSpace(in.SentFolder) != "" {
+		sentFolder, err = normalizeFolder(in.SentFolder)
+		if err != nil {
+			writeActionError(w, err)
+			return
+		}
+	}
+	trustedAuthHosts, err := normalizeTrustedAuthHosts(in.TrustedAuthHosts)
 	if err != nil {
 		writeActionError(w, err)
 		return
@@ -313,11 +347,11 @@ func (api *mailAPI) createAccount(w http.ResponseWriter, r *http.Request) {
 	err = tx.QueryRowContext(ctx, `INSERT INTO mail_accounts(
 		owner_id, provider, account_key, display_name, sender_address,
 		enabled, is_default, imap_host, imap_port, imap_username,
-		smtp_host, smtp_port, smtp_username, folder, sync_interval_seconds, max_per_sync, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,unixepoch()) RETURNING id`,
+		smtp_host, smtp_port, smtp_username, folder, sync_mode, initial_backfill_days, sent_folder, trusted_auth_hosts, sync_interval_seconds, max_per_sync, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,unixepoch()) RETURNING id`,
 		store.ownerID, provider, accountKey, displayName, sender,
 		boolToInt(enabled), boolToInt(isDefault), imapHost, imapPort, imapUser,
-		smtpHost, smtpPort, smtpUser, folder, syncInterval, maxPerSync).Scan(&accountID)
+		smtpHost, smtpPort, smtpUser, folder, syncMode, backfillDays, sentFolder, trustedAuthHosts, syncInterval, maxPerSync).Scan(&accountID)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			writeActionError(w, fmt.Errorf("%w: аккаунт с таким ключом уже существует", errAccountConflict))
@@ -593,16 +627,52 @@ func (api *mailAPI) updateAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if in.SyncMode != nil {
+		v, err := normalizeSyncMode(*in.SyncMode)
+		if err != nil {
+			writeActionError(w, err)
+			return
+		}
+		next.SyncMode = v
+	}
+	if in.InitialBackfillDays != nil {
+		v, err := normalizeBackfillDays(*in.InitialBackfillDays)
+		if err != nil {
+			writeActionError(w, err)
+			return
+		}
+		next.InitialBackfillDays = v
+	}
+	if in.SentFolder != nil {
+		if strings.TrimSpace(*in.SentFolder) == "" {
+			next.SentFolder = ""
+		} else {
+			v, err := normalizeFolder(*in.SentFolder)
+			if err != nil {
+				writeActionError(w, err)
+				return
+			}
+			next.SentFolder = v
+		}
+	}
+	if in.TrustedAuthHosts != nil {
+		v, err := normalizeTrustedAuthHosts(*in.TrustedAuthHosts)
+		if err != nil {
+			writeActionError(w, err)
+			return
+		}
+		next.TrustedAuthHosts = v
+	}
 	res, err := tx.ExecContext(ctx, `UPDATE mail_accounts SET
 		display_name=?, sender_address=?, enabled=?, is_default=CASE WHEN ?=1 THEN ? ELSE is_default END,
 		imap_host=?, imap_port=?, imap_username=?,
 		smtp_host=?, smtp_port=?, smtp_username=?,
-		folder=?, sync_interval_seconds=?, max_per_sync=?, updated_at=unixepoch()
+		folder=?, sync_mode=?, initial_backfill_days=?, sent_folder=?, trusted_auth_hosts=?, sync_interval_seconds=?, max_per_sync=?, updated_at=unixepoch()
 		WHERE owner_id=? AND id=? AND archived_at IS NULL`,
 		next.DisplayName, next.Sender, boolToInt(next.Enabled), boolToInt(in.IsDefault != nil), boolToInt(next.IsDefault),
 		next.IMAPHost, next.IMAPPort, next.IMAPUsername,
 		next.SMTPHost, next.SMTPPort, next.SMTPUsername,
-		next.Folder, next.SyncIntervalSeconds, next.MaxPerSync,
+		next.Folder, next.SyncMode, next.InitialBackfillDays, next.SentFolder, next.TrustedAuthHosts, next.SyncIntervalSeconds, next.MaxPerSync,
 		store.ownerID, id)
 	if err != nil {
 		writeActionError(w, err)

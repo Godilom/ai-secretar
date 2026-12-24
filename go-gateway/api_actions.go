@@ -27,15 +27,16 @@ type mailAPI struct {
 }
 
 type mailPreview struct {
-	MessageID int64  `json:"message_id"`
-	AccountID int64  `json:"account_id"`
-	Revision  int64  `json:"revision"`
-	From      string `json:"from"`
-	To        string `json:"to"`
-	Subject   string `json:"subject"`
-	Draft     string `json:"draft"`
-	ExpiresAt int64  `json:"expires_at"`
-	Token     string `json:"preview_token,omitempty"`
+	MessageID       int64  `json:"message_id"`
+	AccountID       int64  `json:"account_id"`
+	Revision        int64  `json:"revision"`
+	From            string `json:"from"`
+	To              string `json:"to"`
+	Subject         string `json:"subject"`
+	Draft           string `json:"draft"`
+	ExpiresAt       int64  `json:"expires_at"`
+	Token           string `json:"preview_token,omitempty"`
+	MessageIDHeader string `json:"-"`
 }
 
 func newMailAPI(app *App) *mailAPI {
@@ -84,14 +85,38 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+var allowedCategories = map[string]bool{
+	"waiting": true,
+	"all":     true,
+	"drafts":  true,
+	"urgent":  true,
+	"sent":    true,
+	"spam":    true,
+}
+
 func handleListEmails(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	store := requestStore(r)
 	filters := r.URL.Query()
 	status, query := filters.Get("status"), strings.TrimSpace(filters.Get("q"))
+	category := strings.ToLower(strings.TrimSpace(filters.Get("category")))
+	unreadOnly := filters.Get("unread") == "1" || filters.Get("unread") == "true"
+	cursor := strings.TrimSpace(filters.Get("cursor"))
+	envelope := filters.Get("envelope") == "1" || filters.Get("envelope") == "true"
+
 	if status != "" && !allowedStatuses[status] {
 		writeError(w, 400, "неизвестный status")
 		return
+	}
+	if category != "" && !allowedCategories[category] {
+		writeError(w, 400, "неизвестная category")
+		return
+	}
+	if cursor != "" {
+		if _, _, ok := parsePageCursor(cursor); !ok {
+			writeError(w, 400, "некорректный cursor")
+			return
+		}
 	}
 	if utf8.RuneCountInString(query) > 256 {
 		writeError(w, 400, "запрос поиска длиннее 256 символов")
@@ -118,12 +143,59 @@ func handleListEmails(w http.ResponseWriter, r *http.Request) {
 		}
 		accountID = id
 	}
-	messages, err := store.list(ctx, accountID, status, query, limit)
+	items, nextCursor, hasMore, totalMatching, err := store.listPaginated(ctx, accountID, status, category, query, unreadOnly, cursor, limit)
 	if err != nil {
 		writeActionError(w, err)
 		return
 	}
-	writeJSON(w, 200, messages)
+	if nextCursor != "" {
+		w.Header().Set("X-Next-Cursor", nextCursor)
+	}
+	if hasMore {
+		w.Header().Set("X-Has-More", "1")
+	} else {
+		w.Header().Set("X-Has-More", "0")
+	}
+	w.Header().Set("X-Total-Matching", strconv.Itoa(totalMatching))
+	if envelope {
+		counts, cerr := store.counts(ctx, accountID)
+		if cerr != nil {
+			writeActionError(w, cerr)
+			return
+		}
+		writeJSON(w, 200, messagePage{
+			Items:         items,
+			NextCursor:    nextCursor,
+			HasMore:       hasMore,
+			TotalMatching: totalMatching,
+			Counts:        counts,
+		})
+		return
+	}
+	writeJSON(w, 200, items)
+}
+
+func handleEmailCounts(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	store := requestStore(r)
+	var accountID int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("account_id")); raw != "" {
+		id, ok := parseID(w, raw)
+		if !ok {
+			return
+		}
+		if _, err := store.account(ctx, id); err != nil {
+			writeActionError(w, err)
+			return
+		}
+		accountID = id
+	}
+	counts, err := store.counts(ctx, accountID)
+	if err != nil {
+		writeActionError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, counts)
 }
 
 type messageAction func(http.ResponseWriter, *http.Request, mailStore, scopedMessage)

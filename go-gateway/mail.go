@@ -65,6 +65,10 @@ func composeReply(from string, e StoredEmail) (to string, msg []byte, err error)
 
 // buildMessage собирает письмо руками: заголовки + пустая строка + тело в base64
 func buildMessage(from, to, subject, body string) []byte {
+	return buildMessageWithID(from, to, subject, body, "")
+}
+
+func buildMessageWithID(from, to, subject, body, messageID string) []byte {
 	// Перенос строки в заголовке = возможность дописать свои заголовки (header injection). Вырезаем.
 	noNewlines := strings.NewReplacer("\r", " ", "\n", " ")
 
@@ -78,6 +82,9 @@ func buildMessage(from, to, subject, body string) []byte {
 	// Кириллицу в заголовке нельзя слать как есть — кодируем в =?utf-8?q?...?=
 	header("Subject", mime.QEncoding.Encode("utf-8", noNewlines.Replace(subject)))
 	header("Date", time.Now().Format(time.RFC1123Z))
+	if strings.TrimSpace(messageID) != "" {
+		header("Message-ID", strings.TrimSpace(messageID))
+	}
 	header("MIME-Version", "1.0")
 	header("Content-Type", "text/plain; charset=utf-8")
 	header("Content-Transfer-Encoding", "base64")

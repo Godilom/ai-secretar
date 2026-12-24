@@ -173,7 +173,7 @@ func (t realSMTPTransport) Send(ctx context.Context, account mailAccount, creds 
 	}
 	defer c.Close()
 
-	raw := buildMessage(preview.From, preview.To, preview.Subject, preview.Draft)
+	raw := buildMessageWithID(preview.From, preview.To, preview.Subject, preview.Draft, preview.MessageIDHeader)
 	if err = c.Mail(preview.From); err != nil {
 		return err
 	}

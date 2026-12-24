@@ -54,7 +54,7 @@ func TestV050MigrationV8ToV9RollbackAndDataPreservation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	migrationScalar(t, raw2, 10, "PRAGMA user_version")
+	migrationScalar(t, raw2, len(gatewayMigrations), "PRAGMA user_version")
 	migrationScalar(t, raw2, "en", "SELECT language FROM user_settings WHERE owner_id=1")
 	migrationScalar(t, raw2, "system", "SELECT theme_mode FROM user_settings WHERE owner_id=1")
 	migrationScalar(t, raw2, 0, "SELECT onboarding_completed FROM user_settings WHERE owner_id=1")
@@ -538,7 +538,7 @@ func TestV051MigrationV9RollbackAndResume(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	migrationScalar(t, database, 10, "PRAGMA user_version")
+	migrationScalar(t, database, len(gatewayMigrations), "PRAGMA user_version")
 	migrationScalar(t, database, 12, "SELECT session_id FROM sessions WHERE token_hash='fixture-hash'")
 	migrationScalar(t, database, "legacy device", "SELECT device_label FROM sessions WHERE token_hash='fixture-hash'")
 	migrationScalar(t, database, 32, "SELECT length(device_id) FROM sessions")

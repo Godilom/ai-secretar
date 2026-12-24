@@ -149,7 +149,7 @@ class ApiClient {
     return completer.future;
   }
 
-  Future<dynamic> _send(
+  Future<http.Response> _sendRaw(
     String method,
     String path, {
     Object? body,
@@ -214,6 +214,31 @@ class ApiClient {
     if (originalToken != token || server != baseUrl) {
       throw ApiException(0, 'Сессия изменилась', code: 'session_changed');
     }
+    return resp;
+  }
+
+  Future<dynamic> _send(
+    String method,
+    String path, {
+    Object? body,
+    Duration? timeout,
+    bool notifyUnauthorized = true,
+    CancelToken? cancelToken,
+    Map<String, String>? extraHeaders,
+  }) async {
+    final resp = await _sendRaw(
+      method,
+      path,
+      body: body,
+      timeout: timeout,
+      notifyUnauthorized: notifyUnauthorized,
+      cancelToken: cancelToken,
+      extraHeaders: extraHeaders,
+    );
+    return _decodeResponse(resp, notifyUnauthorized: notifyUnauthorized);
+  }
+
+  dynamic _decodeResponse(http.Response resp, {bool notifyUnauthorized = true}) {
     final text = utf8.decode(resp.bodyBytes);
     dynamic data;
     if (text.isNotEmpty) {
@@ -504,6 +529,150 @@ class ApiClient {
       body: {'preview_token': previewToken},
     ),
   );
+
+  Future<EmailPage> emailPage({
+    int limit = 40,
+    String? status,
+    String? category,
+    String? query,
+    int? accountId,
+    bool unreadOnly = false,
+    String? cursor,
+  }) async {
+    final params = <String>['limit=$limit'];
+    if (status != null && status.isNotEmpty) {
+      params.add('status=${Uri.encodeQueryComponent(status)}');
+    }
+    if (category != null && category.isNotEmpty) {
+      params.add('category=${Uri.encodeQueryComponent(category)}');
+    }
+    if (query != null && query.isNotEmpty) {
+      params.add('q=${Uri.encodeQueryComponent(query)}');
+    }
+    if (accountId != null && accountId > 0) {
+      params.add('account_id=$accountId');
+    }
+    if (unreadOnly) {
+      params.add('unread=1');
+    }
+    if (cursor != null && cursor.isNotEmpty) {
+      params.add('cursor=${Uri.encodeQueryComponent(cursor)}');
+    }
+    final resp = await _sendRaw('GET', '/api/emails?${params.join('&')}');
+    final data = _decodeResponse(resp);
+    if (data is Map<String, dynamic>) {
+      final items = ((data['items'] as List?) ?? const [])
+          .map((e) => Email.fromJson(e as Map<String, dynamic>))
+          .toList();
+      return EmailPage(
+        items: items,
+        nextCursor: data['next_cursor'] as String? ?? '',
+        hasMore: data['has_more'] as bool? ?? false,
+        totalMatching: (data['total_matching'] as num?)?.toInt() ?? items.length,
+        counts: data['counts'] is Map<String, dynamic>
+            ? EmailCounts.fromJson(data['counts'] as Map<String, dynamic>)
+            : null,
+      );
+    }
+    final items = (data as List)
+        .map((e) => Email.fromJson(e as Map<String, dynamic>))
+        .toList();
+    final nextCursor = resp.headers['x-next-cursor'] ?? '';
+    final hasMore = resp.headers['x-has-more'] == '1';
+    final total =
+        int.tryParse(resp.headers['x-total-matching'] ?? '') ?? items.length;
+    return EmailPage(
+      items: items,
+      nextCursor: nextCursor,
+      hasMore: hasMore,
+      totalMatching: total,
+    );
+  }
+
+  Future<EmailCounts?> emailCounts({int? accountId}) async {
+    try {
+      final suffix = accountId != null && accountId > 0
+          ? '?account_id=$accountId'
+          : '';
+      final data =
+          await _send('GET', '/api/emails/counts$suffix')
+              as Map<String, dynamic>;
+      return EmailCounts.fromJson(data);
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) return null;
+      rethrow;
+    }
+  }
+
+  Future<SentCheckResult> checkSentReconcile(
+    int uid,
+    int revision, {
+    bool apply = false,
+  }) async => SentCheckResult.fromJson(
+    await _send(
+          'POST',
+          '/api/emails/$uid/reconcile',
+          body: {
+            'action': 'check_sent',
+            'apply': apply,
+            'expected_revision': revision,
+          },
+        )
+        as Map<String, dynamic>,
+  );
+
+  Future<CalendarReconcileResult> reconcileCalendar(
+    int uid,
+    int revision,
+    String action, {
+    bool apply = false,
+    String? calendarEventId,
+  }) async => CalendarReconcileResult.fromJson(
+    await _send(
+          'POST',
+          '/api/emails/$uid/calendar/reconcile',
+          body: {
+            'action': action,
+            'apply': apply,
+            'expected_revision': revision,
+            if (calendarEventId != null && calendarEventId.isNotEmpty)
+              'calendar_event_id': calendarEventId,
+          },
+        )
+        as Map<String, dynamic>,
+  );
+
+  Future<List<CalendarUnknownOp>> unknownCalendarOps() async {
+    try {
+      final data =
+          await _send('GET', '/api/calendar/operations/unknown')
+              as Map<String, dynamic>;
+      return ((data['operations'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(CalendarUnknownOp.fromJson)
+          .toList();
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) return const [];
+      rethrow;
+    }
+  }
+
+  Future<Map<String, dynamic>> reconcileCalendarOp(
+    int opId,
+    int revision,
+    String action, {
+    bool apply = false,
+  }) async =>
+      await _send(
+            'POST',
+            '/api/calendar/operations/$opId/reconcile',
+            body: {
+              'action': action,
+              'apply': apply,
+              'expected_revision': revision,
+            },
+          )
+          as Map<String, dynamic>;
 
   Future<Email> reconcileMessage(
     int uid,

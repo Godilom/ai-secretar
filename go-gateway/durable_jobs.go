@@ -231,6 +231,11 @@ func settleResourceTx(ctx context.Context, tx *sql.Tx, j durableJob, code string
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE messages SET calendar_status=?,revision=revision+1 WHERE owner_id=? AND id=? AND calendar_status='adding'`, status, j.OwnerID, j.MessageID)
 		return err
+	case "calendar_create", "calendar_update", "calendar_delete":
+		if uncertain {
+			return recordUnknownCalendarOpTx(ctx, tx, j, code)
+		}
+		return nil
 	case "analysis":
 		_, err := tx.ExecContext(ctx, `UPDATE messages SET analysis_status='failed',analysis_error=? WHERE owner_id=? AND id=? AND revision=? AND status='pending' AND analysis_status IN ('pending','failed') AND deleted_at IS NULL`, code, j.OwnerID, j.MessageID, j.Revision)
 		return err

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,14 +23,17 @@ import (
 const suspiciousSafeSuggestion = "Подозрительное письмо: не переходите по ссылкам и не отправляйте данные"
 
 type fetchedMailbox struct {
-	Folder      string
-	UIDValidity uint32
+	Folder       string
+	UIDValidity  uint32
+	ExistingUIDs []uint32 // Optional non-nil snapshot of UIDs currently in folder for remote delete/move reconciliation.
 }
 
 type fetchedMessage struct {
 	UID        uint32
 	From       string
 	Subject    string
+	MessageID  string
+	Seen       bool
 	ReceivedAt time.Time
 	Raw        []byte
 	BodyErr    bool
@@ -186,7 +190,7 @@ func (s *MailSyncService) SyncAccount(ctx context.Context, ownerID, accountID in
 		return err == nil, err
 	}
 
-	mbox, batch, _, err := s.fetcher.FetchBatch(ctx, account, password, isKnown)
+	mbox, batch, more, err := s.fetcher.FetchBatch(ctx, account, password, isKnown)
 	if err != nil && len(batch) == 0 {
 		s.recordSyncError(ctx, ownerID, accountID, account.Folder, err)
 		return err
@@ -218,6 +222,9 @@ func (s *MailSyncService) SyncAccount(ctx context.Context, ownerID, accountID in
 	incomplete := fetchErr
 	for _, msg := range batch {
 		if ctx.Err() != nil {
+			if maxUID > 0 {
+				_ = s.advanceSyncCursor(context.Background(), ownerID, accountID, folder, mbox.UIDValidity, maxUID)
+			}
 			return ctx.Err()
 		}
 		if msg.UID == 0 || msg.BodyErr {
@@ -225,14 +232,21 @@ func (s *MailSyncService) SyncAccount(ctx context.Context, ownerID, accountID in
 			incomplete = errors.New("incomplete IMAP message")
 			continue
 		}
-		if err = s.persistFetchedMessage(ctx, ownerID, accountID, folder, mbox.UIDValidity, msg, guard); err != nil {
+		if err = s.persistFetchedMessage(ctx, ownerID, accountID, folder, mbox.UIDValidity, account.TrustedAuthHosts, msg, guard); err != nil {
 			log.Printf("sync persist failed for account %d", accountID)
 			incomplete = err
 			continue
 		}
 		if msg.UID > maxUID {
 			maxUID = msg.UID
+			_ = s.advanceSyncCursor(ctx, ownerID, accountID, folder, mbox.UIDValidity, maxUID)
 		}
+	}
+
+	// Reconcile remotely deleted/moved messages in the active epoch without touching user decisions.
+	removedCount := 0
+	if incomplete == nil && !more && mbox.ExistingUIDs != nil {
+		removedCount = s.reconcileRemoteDeletions(ctx, ownerID, accountID, folder, mbox.UIDValidity, mbox.ExistingUIDs)
 	}
 
 	// Run AI analysis ONLY AFTER all messages are durably persisted in SQLite.
@@ -245,7 +259,51 @@ func (s *MailSyncService) SyncAccount(ctx context.Context, ownerID, accountID in
 		s.recordSyncError(ctx, ownerID, accountID, folder, incomplete)
 		return incomplete
 	}
-	return s.recordSyncSuccess(ctx, ownerID, accountID, folder, mbox.UIDValidity, maxUID)
+	return s.recordSyncSuccess(ctx, ownerID, accountID, folder, mbox.UIDValidity, maxUID, !more, removedCount)
+}
+
+func (s *MailSyncService) advanceSyncCursor(ctx context.Context, ownerID, accountID int64, folder string, uidvalidity, maxUID uint32) error {
+	_, err := fencedSyncExec(ctx, s.db, `UPDATE mail_account_sync_state SET
+		last_uid=CASE
+			WHEN last_uidvalidity <> ? THEN ?
+			WHEN ? > last_uid THEN ?
+			ELSE last_uid
+		END,
+		last_uidvalidity=?
+		WHERE owner_id=? AND account_id=? AND folder=?`,
+		uidvalidity, maxUID, maxUID, maxUID, uidvalidity, ownerID, accountID, folder)
+	return err
+}
+
+func (s *MailSyncService) reconcileRemoteDeletions(ctx context.Context, ownerID, accountID int64, folder string, uidvalidity uint32, existingUIDs []uint32) int {
+	present := make(map[uint32]bool, len(existingUIDs))
+	for _, u := range existingUIDs {
+		present[u] = true
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, uid FROM messages
+		WHERE owner_id=? AND account_id=? AND folder=? AND uidvalidity=? AND deleted_at IS NULL AND remote_deleted=0`,
+		ownerID, accountID, folder, uidvalidity)
+	if err != nil {
+		return 0
+	}
+	var vanished []int64
+	for rows.Next() {
+		var id int64
+		var uid uint32
+		if rows.Scan(&id, &uid) == nil && !present[uid] {
+			vanished = append(vanished, id)
+		}
+	}
+	rows.Close()
+	removed := 0
+	for _, id := range vanished {
+		if res, err := fencedSyncExec(ctx, s.db, `UPDATE messages SET remote_deleted=1 WHERE owner_id=? AND id=? AND remote_deleted=0`, ownerID, id); err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				removed++
+			}
+		}
+	}
+	return removed
 }
 
 func (s *MailSyncService) persistFetchedMessage(
@@ -253,6 +311,7 @@ func (s *MailSyncService) persistFetchedMessage(
 	ownerID, accountID int64,
 	folder string,
 	uidvalidity uint32,
+	trustedAuthHosts string,
 	msg fetchedMessage,
 	guard *Guard,
 ) error {
@@ -260,11 +319,23 @@ func (s *MailSyncService) persistFetchedMessage(
 	if parsed, err := mail.ReadMessage(bytes.NewReader(msg.Raw)); err == nil {
 		header = parsed.Header
 	}
+	msgIDHeader := strings.TrimSpace(msg.MessageID)
+	if msgIDHeader == "" && header != nil {
+		msgIDHeader = strings.TrimSpace(header.Get("Message-ID"))
+	}
+	if len(msgIDHeader) > 256 {
+		msgIDHeader = msgIDHeader[:256]
+	}
 	subject := cleanText(msg.Subject)
 	body := ""
+	var attachments []extractedAttachment
 	if len(msg.Raw) > 0 {
-		body = truncate(cleanText(extractPlainText(msg.Raw)), 4000)
+		plain, atts := extractAttachmentsAndText(msg.Raw)
+		body = truncate(cleanText(plain), 4000)
+		attachments = atts
 	}
+	authRes := parseTrustedAuthResults(header["Authentication-Results"], trustedAuthHosts)
+	authJSONBytes, _ := json.Marshal(authRes)
 	receivedAt := msg.ReceivedAt
 	if receivedAt.IsZero() {
 		receivedAt = s.now().UTC()
@@ -310,24 +381,40 @@ func (s *MailSyncService) persistFetchedMessage(
 		suggestedAction = "Ничего не делать — похоже на спам"
 		suspicious = 1
 		suspicionReason = v.Reason
+	} else if authRes.Trusted && authRes.Warning != "" {
+		suspicious = 1
+		suspicionReason = authRes.Warning
 	}
 
 	res, err := tx.ExecContext(ctx, `INSERT INTO messages(
 		owner_id, account_id, folder, uidvalidity, uid,
 		from_addr, subject, body, received_at,
 		status, draft, urgency, requires_confirmation, suggested_action,
-		suspicious, suspicion_reason, analysis_status, analysis_error)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		suspicious, suspicion_reason, analysis_status, analysis_error,
+		is_unread, message_id_header, auth_results_json, attachment_count)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(owner_id,account_id,folder,uidvalidity,uid) DO NOTHING`,
 		ownerID, accountID, folder, uidvalidity, msg.UID,
 		msg.From, subject, body, receivedAt.UTC().Unix(),
 		status, "", urgency, 0, suggestedAction,
-		suspicious, suspicionReason, analysisStatus, "")
+		suspicious, suspicionReason, analysisStatus, "",
+		boolToInt(!msg.Seen), msgIDHeader, string(authJSONBytes), len(attachments))
 	if err != nil {
 		return err
 	}
 	insertedRows, _ := res.RowsAffected()
 	insertedID, _ := res.LastInsertId()
+
+	if insertedRows == 1 && insertedID > 0 && len(attachments) > 0 {
+		for _, att := range attachments {
+			if _, err = tx.ExecContext(ctx, `INSERT INTO message_attachments(
+				owner_id, message_id, filename, content_type, size_bytes, sha256, disposition, blocked_reason, content)
+				VALUES(?,?,?,?,?,?,?,?,?)`,
+				ownerID, insertedID, att.Filename, att.ContentType, att.SizeBytes, att.SHA256, att.Disposition, att.BlockedReason, att.Content); err != nil {
+				return err
+			}
+		}
+	}
 
 	if _, err = tx.ExecContext(ctx, `INSERT INTO mail_receipts(owner_id,account_id,folder,uidvalidity,uid)
 		VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING`,
@@ -433,7 +520,7 @@ func (s *MailSyncService) recordSyncError(ctx context.Context, ownerID, accountI
 		ownerID, accountID, folder, nowUnix, code, msg)
 }
 
-func (s *MailSyncService) recordSyncSuccess(ctx context.Context, ownerID, accountID int64, folder string, uidvalidity, maxUID uint32) error {
+func (s *MailSyncService) recordSyncSuccess(ctx context.Context, ownerID, accountID int64, folder string, uidvalidity, maxUID uint32, backfillDone bool, removed int) error {
 	nowUnix := s.now().Unix()
 	var syncedCount, pendingAI int
 	_ = s.db.QueryRowContext(ctx, `SELECT
@@ -443,16 +530,22 @@ func (s *MailSyncService) recordSyncSuccess(ctx context.Context, ownerID, accoun
 		ownerID, accountID, folder).Scan(&syncedCount, &pendingAI)
 
 	_, err := fencedSyncExec(ctx, s.db, `INSERT INTO mail_account_sync_state(
-		owner_id,account_id,folder,last_uidvalidity,last_uid,status,
+		owner_id,account_id,folder,last_uidvalidity,last_uid,backfill_completed,last_sync_removed,status,
 		last_attempt_at,last_success_at,last_error_code,last_error,consecutive_errors,
 		synced_messages,pending_ai)
-		VALUES(?,?,?,?,?,'ok',?,?, '', '', 0, ?, ?)
+		VALUES(?,?,?,?,?,?,?,'ok',?,?, '', '', 0, ?, ?)
 		ON CONFLICT(owner_id,account_id,folder) DO UPDATE SET
 			last_uid=CASE
 				WHEN mail_account_sync_state.last_uidvalidity <> excluded.last_uidvalidity THEN excluded.last_uid
 				WHEN excluded.last_uid > mail_account_sync_state.last_uid THEN excluded.last_uid
 				ELSE mail_account_sync_state.last_uid
 			END,
+			backfill_completed=CASE
+				WHEN mail_account_sync_state.last_uidvalidity <> excluded.last_uidvalidity THEN excluded.backfill_completed
+				WHEN excluded.backfill_completed=1 THEN 1
+				ELSE mail_account_sync_state.backfill_completed
+			END,
+			last_sync_removed=excluded.last_sync_removed,
 			last_uidvalidity=excluded.last_uidvalidity,
 			status='ok',
 			last_attempt_at=excluded.last_attempt_at,
@@ -462,7 +555,7 @@ func (s *MailSyncService) recordSyncSuccess(ctx context.Context, ownerID, accoun
 			consecutive_errors=0,
 			synced_messages=excluded.synced_messages,
 			pending_ai=excluded.pending_ai`,
-		ownerID, accountID, folder, uidvalidity, maxUID, nowUnix, nowUnix, syncedCount, pendingAI)
+		ownerID, accountID, folder, uidvalidity, maxUID, boolToInt(backfillDone), removed, nowUnix, nowUnix, syncedCount, pendingAI)
 	return err
 }
 
@@ -526,14 +619,37 @@ func (f realIMAPFetcher) FetchBatch(
 	}
 
 	criteria := imap.NewSearchCriteria()
-	criteria.WithoutFlags = []string{imap.SeenFlag}
+	if strings.EqualFold(account.SyncMode, "unseen") {
+		criteria.WithoutFlags = []string{imap.SeenFlag}
+	} else if account.Sync.LastUIDValidity == mbox.UidValidity && account.Sync.BackfillCompleted && account.Sync.LastUID > 0 {
+		// Incremental cursor sync: fetch only UIDs strictly after last_uid in the same epoch.
+		uidRange := new(imap.SeqSet)
+		uidRange.AddRange(account.Sync.LastUID+1, 0)
+		criteria.Uid = uidRange
+	} else {
+		// Controlled initial history backfill (read + unread messages within initial_backfill_days).
+		days := account.InitialBackfillDays
+		if days <= 0 {
+			days = 30
+		}
+		criteria.Since = time.Now().UTC().AddDate(0, 0, -days)
+	}
 	uids, err := c.UidSearch(criteria)
 	if err != nil {
 		return meta, nil, false, err
 	}
+	if !strings.EqualFold(account.SyncMode, "unseen") {
+		// Snapshot current UIDs in folder (non-fatal) so SyncAccount can mark remotely deleted/moved messages.
+		if allUIDs, aerr := c.UidSearch(imap.NewSearchCriteria()); aerr == nil {
+			meta.ExistingUIDs = allUIDs
+		}
+	}
 
 	var fresh []uint32
 	for _, uid := range uids {
+		if account.Sync.LastUIDValidity == mbox.UidValidity && account.Sync.BackfillCompleted && uid <= account.Sync.LastUID {
+			continue
+		}
 		known, kerr := isKnown(mbox.UidValidity, uid)
 		if kerr != nil {
 			return meta, nil, false, kerr
@@ -559,7 +675,8 @@ func (f realIMAPFetcher) FetchBatch(
 
 	uidset := new(imap.SeqSet)
 	uidset.AddNum(fresh...)
-	items := []imap.FetchItem{imap.FetchUid, imap.FetchEnvelope, imap.FetchInternalDate, fetchBodyItem}
+	boundedFetch := imap.FetchItem(fmt.Sprintf("BODY.PEEK[]<0.%d>", maxMIMEMessageBytes))
+	items := []imap.FetchItem{imap.FetchUid, imap.FetchFlags, imap.FetchEnvelope, imap.FetchInternalDate, boundedFetch}
 
 	ch := make(chan *imap.Message, 10)
 	done := make(chan error, 1)
@@ -572,9 +689,18 @@ func (f realIMAPFetcher) FetchBatch(
 		if msg == nil || msg.Uid == 0 || msg.Envelope == nil {
 			continue
 		}
+		seen := false
+		for _, fl := range msg.Flags {
+			if fl == imap.SeenFlag {
+				seen = true
+				break
+			}
+		}
 		fm := fetchedMessage{
 			UID:        msg.Uid,
 			Subject:    decodeHeader(msg.Envelope.Subject),
+			MessageID:  strings.TrimSpace(msg.Envelope.MessageId),
+			Seen:       seen,
 			ReceivedAt: msg.InternalDate.UTC(),
 		}
 		if fm.ReceivedAt.IsZero() && !msg.Envelope.Date.IsZero() {
@@ -588,7 +714,7 @@ func (f realIMAPFetcher) FetchBatch(
 			if lit == nil {
 				continue
 			}
-			raw, rerr := io.ReadAll(lit)
+			raw, rerr := io.ReadAll(io.LimitReader(lit, maxMIMEMessageBytes))
 			if rerr != nil {
 				fm.BodyErr = true
 				break
@@ -606,6 +732,96 @@ func (f realIMAPFetcher) FetchBatch(
 		return meta, result, more, errors.New("IMAP returned an incomplete batch")
 	}
 	return meta, result, more, nil
+}
+
+func (f realIMAPFetcher) CheckSentMessage(ctx context.Context, account mailAccount, password, sentMessageID, to, subject string, since time.Time) (SentCheckOutcome, error) {
+	dialer := f.dialer
+	if dialer == nil {
+		dialer = newSafeMailDialer(10 * time.Second)
+	}
+	conn, err := dialer.dialTLS(ctx, account.IMAPHost, account.IMAPPort)
+	if err != nil {
+		return SentCheckOutcome{}, err
+	}
+	c, err := client.New(conn)
+	if err != nil {
+		conn.Close()
+		return SentCheckOutcome{}, err
+	}
+	defer c.Logout()
+	c.Timeout = 20 * time.Second
+	if err = c.Login(account.IMAPUsername, password); err != nil {
+		return SentCheckOutcome{}, fmt.Errorf("imap auth failed: %w", err)
+	}
+
+	sentFolder := strings.TrimSpace(account.SentFolder)
+	if sentFolder == "" {
+		mailboxes := make(chan *imap.MailboxInfo, 32)
+		done := make(chan error, 1)
+		go func() {
+			done <- c.List("", "*", mailboxes)
+		}()
+		var candidates []string
+		for m := range mailboxes {
+			if m == nil {
+				continue
+			}
+			for _, attr := range m.Attributes {
+				if strings.EqualFold(attr, `\Sent`) {
+					sentFolder = m.Name
+					break
+				}
+			}
+			lower := strings.ToLower(m.Name)
+			if lower == "sent" || lower == "sent items" || lower == "sent mail" || strings.HasSuffix(lower, "/sent mail") || strings.Contains(lower, "отправленные") {
+				candidates = append(candidates, m.Name)
+			}
+		}
+		_ = <-done
+		if sentFolder == "" && len(candidates) > 0 {
+			sentFolder = candidates[0]
+		}
+	}
+	if sentFolder == "" {
+		return SentCheckOutcome{Supported: false, Detail: "папка «Отправленные» не обнаружена на IMAP-сервере"}, nil
+	}
+	if _, err = c.Select(sentFolder, true); err != nil {
+		return SentCheckOutcome{Supported: false, Folder: sentFolder, Detail: "не удалось открыть папку «Отправленные»"}, nil
+	}
+
+	criteria := imap.NewSearchCriteria()
+	if strings.TrimSpace(sentMessageID) != "" {
+		criteria.Header.Set("Message-ID", strings.TrimSpace(sentMessageID))
+	} else {
+		if strings.TrimSpace(to) != "" {
+			criteria.Header.Set("To", strings.TrimSpace(to))
+		}
+		if strings.TrimSpace(subject) != "" {
+			criteria.Header.Set("Subject", strings.TrimSpace(subject))
+		}
+		if !since.IsZero() {
+			criteria.Since = since.Add(-24 * time.Hour)
+		}
+	}
+	uids, err := c.UidSearch(criteria)
+	if err != nil {
+		return SentCheckOutcome{Supported: true, Folder: sentFolder, Detail: "ошибка поиска в папке «Отправленные»"}, err
+	}
+	if len(uids) > 0 {
+		return SentCheckOutcome{
+			Supported:  true,
+			Found:      true,
+			Folder:     sentFolder,
+			MatchedUID: uids[len(uids)-1],
+			Detail:     fmt.Sprintf("совпадение найдено в папке «%s» (UID %d)", sentFolder, uids[len(uids)-1]),
+		}, nil
+	}
+	return SentCheckOutcome{
+		Supported: true,
+		Found:     false,
+		Folder:    sentFolder,
+		Detail:    fmt.Sprintf("письмо не найдено в папке «%s»", sentFolder),
+	}, nil
 }
 
 // startScopedSyncLoop polls enabled accounts of the confirmed local owner according to each

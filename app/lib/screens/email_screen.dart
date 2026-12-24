@@ -398,6 +398,84 @@ class _EmailScreenState extends State<EmailScreen> {
     _toast(_s.t('Добавлено в календарь', 'Added to calendar'));
   }
 
+  String? _sentCheckNote;
+  String? _calReconcileNote;
+
+  Future<void> _checkSentFolder() async {
+    final revision = _email!.revision;
+    setState(() {
+      _working = true;
+      _sentCheckNote = null;
+    });
+    try {
+      final res = await widget.api.checkSentReconcile(
+        widget.uid,
+        revision,
+        apply: false,
+      );
+      if (!mounted) return;
+      setState(() {
+        _sentCheckNote = res.detail.isNotEmpty
+            ? res.detail
+            : (res.found
+                  ? _s.t(
+                      'Письмо найдено в папке «Отправленные». Можно безопасно подтвердить статус «Отправлено».',
+                      'Message found in Sent folder. Safe to mark as Sent.',
+                    )
+                  : _s.t(
+                      'Письмо не найдено в папке «Отправленные». Проверьте ящик перед повторной отправкой.',
+                      'Not found in Sent folder. Verify mailbox before retrying.',
+                    ));
+      });
+    } on ApiException catch (e) {
+      if (mounted) _toast(e.message);
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
+  Future<void> _reconcileCalendar(String action, {bool apply = false}) async {
+    final revision = _email!.revision;
+    setState(() {
+      _working = true;
+      _calReconcileNote = null;
+    });
+    try {
+      final res = await widget.api.reconcileCalendar(
+        widget.uid,
+        revision,
+        action,
+        apply: apply,
+      );
+      if (!mounted) return;
+      if (res.message != null) {
+        _apply(res.message!);
+      }
+      if (res.resolved) {
+        _toast(
+          action == 'confirm_absent'
+              ? _s.t('Неопределённый статус календаря сброшен', 'Calendar status reset')
+              : _s.t('Событие календаря подтверждено', 'Calendar event confirmed'),
+        );
+      } else {
+        setState(() {
+          _calReconcileNote = res.nextHint.isNotEmpty
+              ? res.nextHint
+              : (res.found
+                    ? _s.t('Событие найдено в календаре', 'Event found in calendar')
+                    : _s.t(
+                        'Событие не найдено в Calendar MCP',
+                        'Event not found in Calendar MCP',
+                      ));
+        });
+      }
+    } on ApiException catch (e) {
+      if (mounted) _toast(e.message);
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
   Future<void> _reconcile(String resolution) async {
     final revision = _email!.revision;
     final ok = await _ask(
@@ -460,6 +538,10 @@ class _EmailScreenState extends State<EmailScreen> {
                   const SizedBox(height: 12),
                   _sendUnknownBanner(),
                 ],
+                if (e.calendarStatus == 'unknown') ...[
+                  const SizedBox(height: 12),
+                  _calendarUnknownBanner(),
+                ],
                 const SizedBox(height: 12),
                 SectionCard(
                   icon: Icons.mail_outline,
@@ -472,6 +554,14 @@ class _EmailScreenState extends State<EmailScreen> {
                         ?.copyWith(height: 1.45),
                   ),
                 ),
+                if (e.attachments.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  _attachmentsCard(e.attachments),
+                ],
+                if (e.authResults != null && e.authResults!.source != 'none') ...[
+                  const SizedBox(height: 12),
+                  _authResultsCard(e.authResults!),
+                ],
                 if (e.suggestedAction.isNotEmpty ||
                     e.analysisStatus == 'pending' ||
                     e.analysisStatus == 'failed') ...[
@@ -613,11 +703,27 @@ class _EmailScreenState extends State<EmailScreen> {
               'Connection dropped after SMTP dispatch. Auto-retry is blocked to prevent duplicate mail. Check your Sent folder and confirm the actual state:',
             ),
           ),
+          if (_sentCheckNote != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _sentCheckNote!,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
           const SizedBox(height: 12),
           Wrap(
             spacing: 8,
             runSpacing: 8,
             children: [
+              OutlinedButton.icon(
+                onPressed: _working ? null : _checkSentFolder,
+                icon: const Icon(Icons.search, size: 16),
+                label: Text(
+                  _s.t('Проверить «Отправленные»', 'Check Sent folder'),
+                ),
+              ),
               FilledButton.tonal(
                 onPressed: _working ? null : () => _reconcile('sent'),
                 child: Text(_s.t('Письмо ушло (Отправлено)', 'Already sent')),
@@ -633,6 +739,172 @@ class _EmailScreenState extends State<EmailScreen> {
               ),
             ],
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _calendarUnknownBanner() {
+    return SectionCard(
+      icon: Icons.event_busy_outlined,
+      title: _s.t(
+        'Исход записи в календарь неизвестен',
+        'Calendar operation outcome uncertain',
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            _s.t(
+              'Ответ от Calendar MCP был потерян во время создания встречи. Повторное создание заблокировано, чтобы избежать дубликата. Проверьте состояние в Calendar MCP или сбросьте статус:',
+              'Response from Calendar MCP was lost while creating the event. Duplicate creation is blocked. Verify against Calendar MCP or reset status:',
+            ),
+          ),
+          if (_calReconcileNote != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _calReconcileNote!,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.tonalIcon(
+                onPressed: _working
+                    ? null
+                    : () => _reconcileCalendar('verify', apply: true),
+                icon: const Icon(Icons.fact_check_outlined, size: 16),
+                label: Text(
+                  _s.t('Проверить в календаре', 'Verify in Calendar'),
+                ),
+              ),
+              OutlinedButton(
+                onPressed: _working
+                    ? null
+                    : () => _reconcileCalendar('confirm_absent'),
+                child: Text(
+                  _s.t('События нет (Сбросить)', 'Not created (Reset)'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  static String _formatBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  Widget _attachmentsCard(List<EmailAttachment> items) {
+    final s = Theme.of(context).colorScheme;
+    return SectionCard(
+      icon: Icons.attach_file,
+      title: '${_s.t("Вложения", "Attachments")} (${items.length})',
+      child: Column(
+        children: [
+          for (final att in items)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Row(
+                children: [
+                  Icon(
+                    att.blockedReason.isNotEmpty
+                        ? Icons.block
+                        : Icons.insert_drive_file_outlined,
+                    size: 18,
+                    color: att.blockedReason.isNotEmpty
+                        ? s.error
+                        : s.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          att.filename,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        Text(
+                          '${att.contentType} · ${_formatBytes(att.sizeBytes)}',
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(color: s.onSurfaceVariant),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (att.blockedReason.isNotEmpty)
+                    Pill(
+                      label: _s.t('Заблокировано', 'Blocked'),
+                      bg: statusColors(context, 'error').$1,
+                      fg: statusColors(context, 'error').$2,
+                    )
+                  else if (att.downloadable)
+                    Pill(
+                      label: _s.t('Проверено', 'Safe'),
+                      bg: statusColors(context, 'ok').$1,
+                      fg: statusColors(context, 'ok').$2,
+                    ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _authResultsCard(MailAuthResults auth) {
+    final s = Theme.of(context).colorScheme;
+    final parts = [
+      if (auth.spf.isNotEmpty) 'SPF: ${auth.spf}',
+      if (auth.dkim.isNotEmpty) 'DKIM: ${auth.dkim}',
+      if (auth.dmarc.isNotEmpty) 'DMARC: ${auth.dmarc}',
+    ];
+    return SectionCard(
+      icon: auth.trusted ? Icons.verified_user_outlined : Icons.info_outline,
+      title: _s.t(
+        'Проверка отправителя (заголовки)',
+        'Sender authentication headers',
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            auth.trusted
+                ? _s.t(
+                    'Источник: доверенный заголовок ${auth.authServId} (без локальной криптопроверки Core).',
+                    'Source: trusted relay header ${auth.authServId} (not cryptographically re-verified by Core).',
+                  )
+                : _s.t(
+                    'Заголовок Authentication-Results не от доверенного узла — результат не подтверждён.',
+                    'Authentication-Results header is not from a trusted host — unverified.',
+                  ),
+            style: Theme.of(
+              context,
+            ).textTheme.bodySmall?.copyWith(color: s.onSurfaceVariant),
+          ),
+          if (parts.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              parts.join(' · '),
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ],
+          if (auth.warning.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(auth.warning, style: TextStyle(color: s.error)),
+          ],
         ],
       ),
     );

@@ -1,15 +1,15 @@
-# Как устроен ИИ-секретарь сегодня (v0.5.2)
+# Как устроен ИИ-секретарь сегодня (v0.5.3)
 
-Срез `feature/v0.5.2-infrastructure-security` от `feature/v0.5.1-security-reliability` (`2e44db4`). Ниже показаны фактические границы доверия, контуры выполнения и схемы хранения.
+Срез `feature/v0.5.3-mail-calendar-reliability` от `review/v0.5.2` (`a9b7c8d`). Ниже показаны фактические границы доверия, контуры выполнения и схемы хранения.
 
 ```mermaid
 flowchart LR
-  UI["Flutter Web / Desktop / Android\n(WorkspaceShell + DraftStore + 14 Settings)"] -->|HTTPS same-origin Web / native Bearer| Proxy["TLS reverse proxy (Compose HTTPS) / Core TLS (native)"]
+  UI["Flutter Web / Desktop / Android\n(WorkspaceShell + Pagination + Attachments + Reconcile + 14 Settings)"] -->|HTTPS same-origin Web / native Bearer| Proxy["TLS reverse proxy (Compose HTTPS) / Core TLS (native)"]
   Proxy -->|REST + Outbox cursor/ACK| Core
-  subgraph Core["go-gateway (Core Go :8080, SQLite v10 WAL)"]
-    API["Owner-scoped REST API\n(Auth, Setup, Mail, Calendar, Accounts, Jobs, Settings, Backup)"] --> DB[("secretary.db (v10)\ndurable_jobs / outbox / messages / accounts / sessions / user_settings")]
-    Sched["Multi-User Scheduler\n(fair per-owner, auto_sync_enabled)"] --> DB
-    Workers["Durable Workers\n(atomic lease + fencing + heartbeat + DLQ)"] <--> DB
+  subgraph Core["go-gateway (Core Go :8080, SQLite v11 WAL)"]
+    API["Owner-scoped REST API\n(Auth, Setup, Mail/Pagination/Attachments, Calendar/Reconcile, Accounts, Jobs/DLQ Archive, Settings, Backup)"] --> DB[("secretary.db (v11)\ndurable_jobs / durable_jobs_archive / outbox / messages / message_attachments\ncalendar_reconciliations / calendar_operations / accounts / sessions / user_settings")]
+    Sched["Multi-User Scheduler\n(fair per-owner, backfill + incremental UID sync)"] --> DB
+    Workers["Durable Workers\n(atomic lease + fencing + heartbeat + DLQ archive)"] <--> DB
   end
   Workers -->|HMAC + nonce + owner scope| Cal["calendar-mcp (Go :8095)\ninternal network only"]
   Cal --> CalDB[("calendar.db (v2)\nowner-scoped events")]
@@ -22,7 +22,7 @@ flowchart LR
 
 - **`go-gateway` (Core, единый владелец бизнес-состояния и сессий):**
   - Управляет пользователями, сессиями с `device_label` и отзывом (`GET /api/sessions` и `DELETE /api/sessions/{id}`, `POST /api/security/change-password`, `POST /api/logout-all`), первичным созданием владельца в локальном однопользовательском экземпляре по одноразовому коду с TTL 15 минут. `session_id` и `device_id` хранятся явно; `server_identity` определяет экземпляр.
-  - Владеет транзакционной схемой SQLite `v10` (`PRAGMA user_version = 10`, WAL, `MaxOpenConns(1)`, `foreign_keys = ON`).
+  - Владеет транзакционной схемой SQLite `v11` (`PRAGMA user_version = 11`, WAL, `MaxOpenConns(1)`, `foreign_keys = ON`).
   - Выполняет фоновые операции через `durable_jobs` и `job_attempts` с атомарным захватом lease, heartbeat, fencing старых воркеров, backoff с jitter, отменой и DLQ.
   - Публикует owner-scoped события в `outbox_events` / `outbox_deliveries` в тех же транзакциях, а при чтении применяет к флагу important настройки `notifications.enabled`, `urgent_only` и `quiet_hours` в IANA часовом поясе владельца.
   - Шифрует учётные данные почтовых аккаунтов (AES-256-GCM с `MAIL_CREDENTIALS_KEY`), применяет SSRF-защиту и никогда не передаёт почтовые секреты в Agent, Calendar MCP или UI.
@@ -41,7 +41,7 @@ flowchart LR
 
 | Хранилище | Версия | Основные таблицы и гарантии |
 |---|---|---|
-| Core SQLite (`secretary.db`) | **v10** | `users`, `sessions` (+`device_label`, `session_id`, `device_id`), `server_identity`, `owner_client_keys`, `user_settings` (+`display_name`, `theme_mode`, `onboarding_completed`, `automation_json`), `mail_accounts`, `messages`, `durable_jobs`, `job_attempts`, `outbox_state`, `outbox_events`, `outbox_deliveries`, `message_calendar_links`, legacy `emails`/`processed_uids` (сохранены без удаления). |
+| Core SQLite (`secretary.db`) | **v11** | `users`, `sessions`, `server_identity`, `owner_client_keys`, `user_settings`, `mail_accounts` (+`sync_mode`, `initial_backfill_days`, `sent_folder`, `trusted_auth_hosts`), `mail_account_sync_state` (+backfill cursors), `messages` (+`is_unread`, `remote_deleted`, `sent_message_id`, `auth_results_json`, `attachment_count`), `message_attachments`, `calendar_reconciliations`, `calendar_operations`, `durable_jobs`, `durable_jobs_archive`, `job_attempts`, `outbox_*`, `message_calendar_links`, legacy `emails`/`processed_uids` (сохранены без удаления). |
 | Calendar SQLite (`calendar.db`) | **v2** | `events` (с `owner_id`, IANA timezone, revision, source/source_ref, идемпотентностью), `calendar_legacy_adoptions`, `calendar_service_nonces`, `calendar_idempotency`. |
 | Клиент | — | Windows DPAPI и Android Keystore через flutter_secure_storage для токенов и черновиков. Web токен и ключ черновика только в памяти, AES-GCM шифротекст в localStorage. Ключи черновиков в Core привязаны к owner_id. Локальные записи и курсоры имеют область (instance_id, owner_id), черновики дополнительно привязаны к login, message ID, account ID и revision. Исторические черновики изолируются до явного восстановления. |
 
@@ -64,3 +64,9 @@ TLS reverse proxy — отдельный процесс из образа Core, 
 Шифрование секретов аккаунтов использует версионированный MAIL_KEYRING_FILE поверх существующего поля key_version. Core schema v10 сохранена. Ротация офлайн, одной SQLite-транзакцией. Защищённый снимок содержит обе базы, конфигурацию, keyring и заданные TLS-файлы, шифруется отдельным ключом.
 
 [Развёртывание TLS](SECURITY_DEPLOYMENT.md) · [Управление ключами](KEY_MANAGEMENT.md) · [Выпуск v0.5.2](RELEASE_V0.5.2.md)
+
+## Контур надёжности почты и календаря v0.5.3
+
+- Core SQLite `v11` добавляет управляемый backfill + инкрементальный UID-курсор (`sync_mode='all'`, `initial_backfill_days`), обработку смены `UIDVALIDITY` и `remote_deleted`, ограниченное извлечение вложений (`message_attachments`, `GET /api/emails/{id}/attachments/{att_id}` с `sandbox` CSP), доверенный парсинг `Authentication-Results` (`trusted_auth_hosts`, `cryptographically_verified: false`), сверку `send_unknown` через «Отправленные» (`action: "check_sent"` без авто-повтора), серверную сверку `calendar_status='unknown'` и `calendar_operations` с историей `calendar_reconciliations`, keyset-пагинацию `GET /api/emails` + `GET /api/emails/counts` и редактируемую архивацию DLQ (`durable_jobs_archive`, `GET/POST /api/jobs/dlq/archive`).
+
+[Выпуск v0.5.3](RELEASE_V0.5.3.md)

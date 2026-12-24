@@ -121,7 +121,7 @@ def verify_core_crash():
                     assert code == 200 and export["owner"] == name and not export["accounts"]
                     assert export["secrets_included"] is False and token not in json.dumps(export)
                     code, counts = request(base, "/api/backup/status", other)
-                    assert code == 200 and counts["schema_version"] == 10
+                    assert code == 200 and counts["schema_version"] == 11
                     assert counts["messages_count"] == counts["accounts_active"] == 0
                     assert request(base, f"/api/sessions/{primary[0]['id']}", other, method="DELETE")[0] == 404
                     assert request(base, "/api/accounts/1/purge", other, {"confirm": True})[0] == 404
