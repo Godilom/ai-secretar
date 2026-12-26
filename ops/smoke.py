@@ -187,7 +187,8 @@ def smoke(with_browser, web_dir, port, evidence=None):
                 time.sleep(1)
             else:
                 raise RuntimeError("Fixture dependencies unavailable")
-            assert all(status[k] == "blocked" for k in ("imap", "smtp", "gmail", "telegram"))
+            assert all(status[k] == "blocked" for k in ("imap", "smtp", "gmail"))
+            assert status["telegram"] == "disabled"
             assert status.get("events") == "durable"
             assert request(base, "/api/emails")[0] == 401
             code, auth = request(base, "/api/login", data={"login": LOGIN, "password": password})

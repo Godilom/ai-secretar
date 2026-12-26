@@ -137,7 +137,7 @@ func (c ProxyConfig) NewHTTPClient(timeout time.Duration) (*http.Client, error) 
 	}
 
 	transport := &http.Transport{
-		TLSClientConfig:       tlsCfg,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 		ForceAttemptHTTP2:     false,
 		MaxIdleConns:          16,
 		IdleConnTimeout:       60 * time.Second,
@@ -155,6 +155,17 @@ func (c ProxyConfig) NewHTTPClient(timeout time.Duration) (*http.Client, error) 
 	case ProxyModeHTTP, ProxyModeHTTPS:
 		proxyHost := c.ParsedURL.Host
 		transport.Proxy = http.ProxyURL(c.ParsedURL)
+		// A private proxy CA must never replace the trust roots of the final Bot API TLS session.
+		if c.Mode == ProxyModeHTTPS {
+			tlsCfg.ServerName = c.ParsedURL.Hostname()
+			transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if !strings.EqualFold(addr, proxyHost) {
+					return nil, errors.New("unexpected TLS proxy address")
+				}
+				d := tls.Dialer{NetDialer: baseDialer, Config: tlsCfg}
+				return d.DialContext(ctx, network, proxyHost)
+			}
+		}
 		// Fail-closed: only permit dialing the configured proxy endpoint itself!
 		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			if !strings.EqualFold(addr, proxyHost) {
@@ -226,7 +237,7 @@ func dialSOCKS5(ctx context.Context, dialer *net.Dialer, proxyAddr, targetAddr s
 		if len(user) > 255 || len(pass) > 255 {
 			return nil, errors.New("socks5 credentials exceed RFC 1929 limit")
 		}
-		if _, err := conn.Write([]byte{0x05, 0x02, 0x00, 0x02}); err != nil {
+		if _, err := conn.Write([]byte{0x05, 0x01, 0x02}); err != nil {
 			return nil, fmt.Errorf("socks5 greeting failed: %w", err)
 		}
 	} else {
@@ -243,7 +254,9 @@ func dialSOCKS5(ctx context.Context, dialer *net.Dialer, proxyAddr, targetAddr s
 	}
 	switch methodResp[1] {
 	case 0x00:
-		// No authentication required
+		if hasAuth {
+			return nil, errors.New("socks5 proxy declined authentication")
+		}
 	case 0x02:
 		if !hasAuth {
 			return nil, errors.New("socks5 proxy requires authentication")

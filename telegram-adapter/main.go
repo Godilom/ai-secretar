@@ -21,15 +21,15 @@ import (
 )
 
 type AdapterConfig struct {
-	ListenAddr   string
-	DBPath       string
-	CoreURL      string
-	ServiceKey   string
-	BotToken     string
-	BotAPIBase   string
-	WebAppURL    string
-	Proxy        ProxyConfig
-	PollTimeout  int
+	ListenAddr  string
+	DBPath      string
+	CoreURL     string
+	ServiceKey  string
+	BotToken    string
+	BotAPIBase  string
+	WebAppURL   string
+	Proxy       ProxyConfig
+	PollTimeout int
 }
 
 func loadAdapterConfig() (AdapterConfig, error) {
@@ -64,7 +64,7 @@ func loadAdapterConfig() (AdapterConfig, error) {
 	if apiBase == "" {
 		apiBase = "https://api.telegram.org"
 	}
-	if u, err := url.Parse(apiBase); err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	if u, err := url.Parse(apiBase); err != nil || (u.Scheme != "https" && !net.ParseIP(u.Hostname()).IsLoopback()) || u.Hostname() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return AdapterConfig{}, errors.New("TELEGRAM_API_BASE_URL must be a valid HTTP(S) URL")
 	}
 	proxyCfg, err := ParseProxyConfig(
@@ -153,7 +153,7 @@ func runAdapter() error {
 		_, _ = db.ExecContext(initCtx, `INSERT INTO adapter_state(key,value,updated_at) VALUES('bot_username',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`, me.Username, time.Now().Unix())
 		log.Printf("telegram-adapter connected as @%s via %s", me.Username, cfg.Proxy.RedactedURL())
 	} else if err != nil {
-		log.Printf("telegram-adapter initial getMe deferred (%s): %s", cfg.Proxy.RedactedURL(), tgClient.Redact(err.Error()))
+		log.Print("telegram-adapter initial getMe deferred")
 	}
 	initCancel()
 
@@ -249,10 +249,14 @@ func runUpdatePoller(ctx context.Context, db *sql.DB, tg *TelegramClient, bot *B
 			retryAfter := 0
 			var te TGAPIError
 			if errors.As(err, &te) {
+				if te.StatusCode == 409 {
+					log.Print("telegram polling stopped: conflict 409")
+					return
+				}
 				retryAfter = te.RetryAfter
 			}
 			delay := backoffWithJitter(failStreak, retryAfter)
-			log.Printf("telegram getUpdates error (attempt=%d, next=%s): %s", failStreak, delay, tg.Redact(err.Error()))
+			log.Printf("telegram getUpdates error (attempt=%d, next=%s, code=%d)", failStreak, delay, te.StatusCode)
 			if !waitCtx(ctx, delay) {
 				return
 			}
@@ -260,14 +264,25 @@ func runUpdatePoller(ctx context.Context, db *sql.DB, tg *TelegramClient, bot *B
 		}
 		failStreak = 0
 		for _, u := range updates {
-			if u.UpdateID >= offset {
-				offset = u.UpdateID + 1
-				_, _ = db.ExecContext(ctx, `INSERT INTO adapter_state(key,value,updated_at) VALUES('last_update_offset',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
-					strconv.FormatInt(offset, 10), time.Now().Unix())
+			if u.UpdateID < offset {
+				continue
 			}
-			if err := bot.HandleUpdate(ctx, u); err != nil && ctx.Err() == nil {
-				log.Printf("telegram update %d error: %s", u.UpdateID, tg.Redact(err.Error()))
+			if err := bot.HandleUpdate(ctx, u); err != nil {
+				log.Print("telegram update processing interrupted")
+				if !waitCtx(ctx, time.Second) {
+					return
+				}
+				break
 			}
+			next := u.UpdateID + 1
+			if _, err = db.ExecContext(ctx, `INSERT INTO adapter_state(key,value,updated_at) VALUES('last_update_offset',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+				strconv.FormatInt(next, 10), time.Now().Unix()); err != nil {
+				if !waitCtx(ctx, time.Second) {
+					return
+				}
+				break
+			}
+			offset = next
 		}
 	}
 }

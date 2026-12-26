@@ -160,6 +160,13 @@ def supervise(args):
             excluded |= {"CALENDAR_API_KEY", "CALENDAR_URL", "MAIL_CREDENTIALS_KEY", "TELEGRAM_SERVICE_KEY"}
         elif name == "telegram":
             excluded |= {"AGENT_API_KEY", "CALENDAR_API_KEY", "CALENDAR_URL", "MAIL_CREDENTIALS_KEY"}
+        if name=="telegram":
+            allowed={"PATH","SYSTEMROOT","WINDIR","TEMP","TMP","TMPDIR","LANG","SECRETARY_MANAGED",
+                     "SECRETARY_STOP_FILE","CORE_URL","TELEGRAM_ADAPTER_ADDR","TELEGRAM_DB",
+                     "TELEGRAM_SERVICE_KEY","TELEGRAM_BOT_USERNAME","TELEGRAM_API_BASE_URL",
+                     "PUBLIC_HTTPS_ORIGIN","SECRETARY_CONTAINER"} | tg_only_secrets
+            service_envs[name]={k:v for k,v in env.items() if k in allowed}
+            continue
         service_envs[name] = {key: value for key, value in env.items() if key not in excluded}
     for cwd, command in configs.values():
         if not Path(command[0]).is_file():
@@ -409,6 +416,9 @@ def main():
                     raise ValueError("add-user requires MULTI_USER_ENABLED=1 and an initialized instance")
                 env["OWNER_LOGIN"] = args.login.strip().lower()
             cmd = "create-user" if action in {"owner", "add-user"} else action
+            for key in list(env):
+                if key.startswith("TELEGRAM_"):
+                    del env[key]
             run([str(binaries(args.instance)["core"]), cmd, env["OWNER_LOGIN"]],
                 args.instance / "core", env=env)
     elif action == "build-web":

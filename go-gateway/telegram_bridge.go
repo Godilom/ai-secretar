@@ -285,7 +285,14 @@ func (b *telegramBridge) requireTelegramService(scope string, requireBinding boo
 			writeError(w, http.StatusServiceUnavailable, "telegram service bridge is not configured")
 			return
 		}
-		if r.URL.Query().Has("owner_id") || strings.TrimSpace(r.Header.Get("X-Owner-ID")) != "" {
+		query, parseErr := url.ParseQuery(r.URL.RawQuery)
+		for _, values := range query {
+			if len(values) != 1 {
+				writeError(w, 400, "ambiguous query")
+				return
+			}
+		}
+		if parseErr != nil || r.URL.RawPath != "" || query.Has("owner_id") || strings.TrimSpace(r.Header.Get("X-Owner-ID")) != "" {
 			drainBody(r)
 			writeError(w, http.StatusBadRequest, "client-supplied owner_id is forbidden")
 			return
@@ -348,7 +355,7 @@ func (b *telegramBridge) requireTelegramService(scope string, requireBinding boo
 			writeError(w, http.StatusUnauthorized, "invalid service token lifetime")
 			return
 		}
-		if now > claims.ExpiresAt+telegramMaxClockSkew || claims.IssuedAt > now+telegramMaxClockSkew {
+		if now >= claims.ExpiresAt+telegramMaxClockSkew || claims.IssuedAt > now+telegramMaxClockSkew {
 			drainBody(r)
 			writeError(w, http.StatusUnauthorized, "expired service token")
 			return

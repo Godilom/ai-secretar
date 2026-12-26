@@ -418,6 +418,12 @@ func TestBotIsolationDedupCallbacksPreviewSendOutboxAckAnd429(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid token"})
+		case r.URL.Path == "/api/internal/telegram/context":
+			if _, ok := activeBindings["bind-owner-1"]; !ok {
+				w.WriteHeader(401)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(CoreContext{BindingID: "bind-owner-1"})
 		case r.URL.Path == "/api/internal/telegram/bindings/active":
 			list := make([]BindingRef, 0, len(activeBindings))
 			for _, b := range activeBindings {
@@ -493,7 +499,7 @@ func TestBotIsolationDedupCallbacksPreviewSendOutboxAckAnd429(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(mockTG.lastSentText(), "личном чате") {
+	if mockTG.sentCount() != 0 {
 		t.Fatalf("expected group chat rejection, got: %s", mockTG.lastSentText())
 	}
 
@@ -557,6 +563,25 @@ func TestBotIsolationDedupCallbacksPreviewSendOutboxAckAnd429(t *testing.T) {
 		t.Fatalf("double confirm must only send once, got %d", sendConfirmCount)
 	}
 
+	// Cancellation must invalidate the original confirmation, even on the old keyboard.
+	if err := bot.sendPreviewForConfirm(context.Background(), bind1, 501); err != nil {
+		t.Fatal(err)
+	}
+	var cancel, confirm string
+	if err := db.QueryRow("SELECT token, json_extract(payload_json,'$.confirm') FROM callback_tokens WHERE action='cancel_send' ORDER BY rowid DESC LIMIT 1").Scan(&cancel, &confirm); err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range []string{cancel, confirm} {
+		if err := bot.handleCallback(context.Background(), &TGCallbackQuery{ID: "cancel-test", From: TGUser{ID: 1001}, Message: &TGMessage{Chat: TGChat{ID: 1001, Type: "private"}}, Data: data}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	count := sendConfirmCount
+	mu.Unlock()
+	if count != 1 {
+		t.Fatal("cancelled send reached Core")
+	}
 	// 5. Outbox poll persists to SQLite BEFORE ACK + HTTP 429 retry_after handling + restart resilience!
 	mu.Lock()
 	eventsQueue[bind1.BindingID] = []CoreOutboxEvent{
@@ -616,6 +641,19 @@ func TestBotIsolationDedupCallbacksPreviewSendOutboxAckAnd429(t *testing.T) {
 		t.Fatalf("expected ambiguous post-write drop to become status='unknown', got %s", status)
 	}
 
+	mu.Lock()
+	delete(activeBindings, bind1.BindingID)
+	mu.Unlock()
+	before := mockTG.sentCount()
+	if _, err := db.Exec("UPDATE notification_deliveries SET status='pending' WHERE core_event_id=10"); err != nil {
+		t.Fatal(err)
+	}
+	if err := outbox.DeliverPending(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if before != mockTG.sentCount() {
+		t.Fatal("stale local binding delivered after revocation")
+	}
 	// 7. Prune keeps DB healthy and bounded.
 	if err := pruneAdapterHistory(context.Background(), db, time.Now()); err != nil {
 		t.Fatal(err)

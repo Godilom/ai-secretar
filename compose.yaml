@@ -96,14 +96,14 @@ services:
       TELEGRAM_ADAPTER_ADDR: 0.0.0.0:8096
       TELEGRAM_DB: /data/telegram.db
       CORE_URL: http://core:8080
-      TELEGRAM_SERVICE_KEY: ${TELEGRAM_SERVICE_KEY:?configure TELEGRAM_SERVICE_KEY}
-      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?configure TELEGRAM_BOT_TOKEN}
+      TELEGRAM_SERVICE_KEY: ${TELEGRAM_SERVICE_KEY:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_API_BASE_URL: ${TELEGRAM_API_BASE_URL:-https://api.telegram.org}
       TELEGRAM_PROXY_MODE: ${TELEGRAM_PROXY_MODE:-direct}
       TELEGRAM_PROXY_URL: ${TELEGRAM_PROXY_URL:-}
       PUBLIC_HTTPS_ORIGIN: ${PUBLIC_HTTPS_ORIGIN:-}
     volumes: [telegram_data:/data]
-    networks: [telegram_internal, egress]
+    networks: [telegram_internal, telegram_egress]
     depends_on:
       core:
         condition: service_healthy
@@ -132,6 +132,7 @@ networks:
   telegram_internal:
     internal: true
   egress: {}
+  telegram_egress: {}
 volumes:
   core_data: {}
   calendar_data: {}

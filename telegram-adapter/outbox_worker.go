@@ -198,6 +198,11 @@ func (w *OutboxWorker) PollOnce(ctx context.Context) error {
 			continue
 		}
 		if len(resp.Events) == 0 && resp.LastID <= it.cursor {
+			if it.cursor > 0 {
+				if err := w.Core.AckEvents(ctx, it.bind, it.cursor); err != nil {
+					continue
+				}
+			}
 			continue
 		}
 
@@ -208,16 +213,22 @@ func (w *OutboxWorker) PollOnce(ctx context.Context) error {
 			return err
 		}
 		var pendingCount int
-		_ = tx.QueryRowContext(ctx, `SELECT count(*) FROM notification_deliveries WHERE binding_id=? AND status='pending'`, it.bind.BindingID).Scan(&pendingCount)
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM notification_deliveries WHERE binding_id=? AND status IN ('pending','unknown')`, it.bind.BindingID).Scan(&pendingCount); err != nil {
+			tx.Rollback()
+			return err
+		}
 		for _, ev := range resp.Events {
 			if !ev.Important {
 				continue
 			}
 			if pendingCount >= maxPendingNotificationsPerBinding {
 				// Bounded queue: stop enqueueing excess notifications; mark dead for audit.
-				_, _ = tx.ExecContext(ctx, `INSERT OR IGNORE INTO notification_deliveries(binding_id, core_event_id, event_uuid, chat_id, text, buttons_json, status, attempts, next_attempt_at, last_error, created_at, updated_at)
+				if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO notification_deliveries(binding_id, core_event_id, event_uuid, chat_id, text, buttons_json, status, attempts, next_attempt_at, last_error, created_at, updated_at)
 					VALUES(?, ?, ?, ?, ?, '[]', 'dead', 0, 0, 'queue_cap_exceeded', ?, ?)`,
-					it.bind.BindingID, ev.ID, ev.EventID, it.bind.TelegramChatID, formatMinimalNotification(it.bind.Language, ev), nowUnix, nowUnix)
+					it.bind.BindingID, ev.ID, ev.EventID, it.bind.TelegramChatID, formatMinimalNotification(it.bind.Language, ev), nowUnix, nowUnix); err != nil {
+					tx.Rollback()
+					return err
+				}
 				continue
 			}
 			var buttons [][]TGInlineButton
@@ -268,7 +279,7 @@ func (w *OutboxWorker) DeliverPending(ctx context.Context) error {
 	rows, err := w.DB.QueryContext(ctx, `SELECT d.id, d.binding_id, d.chat_id, d.text, d.buttons_json, d.attempts
 		FROM notification_deliveries d
 		JOIN adapter_bindings b ON b.binding_id = d.binding_id
-		WHERE d.status='pending' AND d.next_attempt_at<=? AND b.active=1
+		WHERE d.status='pending' AND d.next_attempt_at<=? AND b.active=1 AND d.chat_id=b.telegram_chat_id AND d.chat_id=b.telegram_user_id
 		ORDER BY d.id ASC LIMIT 20`, nowUnix)
 	if err != nil {
 		return err
@@ -303,7 +314,21 @@ func (w *OutboxWorker) DeliverPending(ctx context.Context) error {
 		if len(buttons) > 0 {
 			kb = &TGInlineKeyboard{InlineKeyboard: buttons}
 		}
+		// Validate against Core immediately before dispatch. Fail closed when Core is down.
+		ref := BindingRef{BindingID: it.bindingID, TelegramUserID: it.chatID, TelegramChatID: it.chatID}
+		live, authErr := w.Core.GetContext(ctx, ref)
+		if authErr != nil || live.BindingID != it.bindingID {
+			continue
+		}
+		// Persist the ambiguous state BEFORE the network write. A crash cannot cause a resend.
 		attemptNo := it.attempts + 1
+		claim, err := w.DB.ExecContext(ctx, `UPDATE notification_deliveries SET status='unknown',last_error='dispatch_started',attempts=?,updated_at=? WHERE id=? AND status='pending' AND attempts=? AND EXISTS(SELECT 1 FROM adapter_bindings WHERE binding_id=? AND active=1 AND telegram_chat_id=?)`, attemptNo, started, it.id, it.attempts, it.bindingID, it.chatID)
+		if err != nil {
+			return err
+		}
+		if n, _ := claim.RowsAffected(); n != 1 {
+			continue
+		}
 		_, sendErr := w.Telegram.SendMessage(ctx, it.chatID, it.text, kb)
 		finished := w.now().Unix()
 
@@ -331,7 +356,7 @@ func (w *OutboxWorker) DeliverPending(ctx context.Context) error {
 					outcome = "retry"
 					newStatus = "pending"
 					delay := backoffWithJitter(attemptNo, te.RetryAfter)
-					nextAt = w.now().Add(delay).Unix()
+					nextAt = w.now().Add(delay + time.Second - time.Nanosecond).Unix()
 				}
 			} else {
 				errCode = "transport_error"
@@ -350,10 +375,16 @@ func (w *OutboxWorker) DeliverPending(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		_, _ = tx.ExecContext(ctx, `UPDATE notification_deliveries SET status=?, attempts=?, next_attempt_at=?, last_error=?, updated_at=? WHERE id=?`,
-			newStatus, attemptNo, nextAt, errCode, finished, it.id)
-		_, _ = tx.ExecContext(ctx, `INSERT INTO delivery_attempts(delivery_id, attempt_no, started_at, finished_at, outcome, error_code) VALUES(?, ?, ?, ?, ?, ?)`,
-			it.id, attemptNo, started, finished, outcome, errCode)
+		if _, err = tx.ExecContext(ctx, `UPDATE notification_deliveries SET status=?, attempts=?, next_attempt_at=?, last_error=?, updated_at=? WHERE id=?`,
+			newStatus, attemptNo, nextAt, errCode, finished, it.id); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO delivery_attempts(delivery_id, attempt_no, started_at, finished_at, outcome, error_code) VALUES(?, ?, ?, ?, ?, ?)`,
+			it.id, attemptNo, started, finished, outcome, errCode); err != nil {
+			tx.Rollback()
+			return err
+		}
 		if err := tx.Commit(); err != nil {
 			tx.Rollback()
 			return err

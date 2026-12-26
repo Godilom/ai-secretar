@@ -144,8 +144,6 @@ func (b *BotHandler) handleMessage(ctx context.Context, msg *TGMessage) error {
 	}
 	// Strict private-chat-only policy: never allow group, supergroup, or channel control!
 	if strings.ToLower(msg.Chat.Type) != "private" || msg.Chat.ID <= 0 || msg.From.ID != msg.Chat.ID {
-		_, _ = b.Telegram.SendMessage(ctx, msg.Chat.ID,
-			"AI Secretary работает только в личном чате с ботом. / AI Secretary works only in a private chat.", nil)
 		return nil
 	}
 
@@ -475,13 +473,17 @@ func (b *BotHandler) sendPreviewForConfirm(ctx context.Context, bind BindingRef,
 			locText(bind.Language, "⚠️ Не удалось подготовить предпросмотр (проверьте статус письма и аккаунт).", "⚠️ Cannot build send preview (check message status and mail account)."), nil)
 		return sendErr
 	}
+	if len([]rune(prev.Draft+prev.Subject+prev.From+prev.To)) > 3500 {
+		_, err := b.Telegram.SendMessage(ctx, bind.TelegramChatID, locText(bind.Language, "Длинный ответ. Проверьте его целиком в приложении.", "Review this long reply in the app."), nil)
+		return err
+	}
 	// Store the Core-signed preview_token in a short-lived one-time callback token bound to this binding & TG user!
 	confirmTok := b.issueToken(ctx, bind, "send_confirm", map[string]any{
 		"id":            prev.MessageID,
 		"rev":           prev.Revision,
 		"preview_token": prev.Token,
 	}, 5*time.Minute)
-	cancelTok := b.issueToken(ctx, bind, "email_view", map[string]any{"id": prev.MessageID}, 15*time.Minute)
+	cancelTok := b.issueToken(ctx, bind, "cancel_send", map[string]any{"confirm": confirmTok}, 15*time.Minute)
 
 	text := locText(bind.Language,
 		fmt.Sprintf("📤 <b>Подтверждение отправки</b> (rev %d)\nОт: %s\nКому: %s\nТема: %s\n\n%s\n\nОтправить это письмо?",
@@ -637,7 +639,7 @@ func (b *BotHandler) sendUnlinkPrompt(ctx context.Context, bind BindingRef) erro
 }
 
 func (b *BotHandler) handleCallback(ctx context.Context, cq *TGCallbackQuery) error {
-	if cq.Message == nil || strings.ToLower(cq.Message.Chat.Type) != "private" || cq.From.ID != cq.Message.Chat.ID {
+	if cq.From.IsBot || cq.From.ID <= 0 || cq.Message == nil || strings.ToLower(cq.Message.Chat.Type) != "private" || cq.From.ID != cq.Message.Chat.ID {
 		_ = b.Telegram.AnswerCallbackQuery(ctx, cq.ID, "Private chat only.", true)
 		return nil
 	}
@@ -679,6 +681,18 @@ func (b *BotHandler) handleCallback(ctx context.Context, cq *TGCallbackQuery) er
 	_ = b.Telegram.AnswerCallbackQuery(ctx, cq.ID, "", false)
 
 	switch action {
+	case "cancel_send":
+		token, _ := payload["confirm"].(string)
+		res, err := b.DB.ExecContext(ctx, `UPDATE callback_tokens SET consumed_at=? WHERE token=? AND binding_id=? AND action='send_confirm' AND consumed_at=0`, b.now().Unix(), token, bind.BindingID)
+		if err != nil {
+			return err
+		}
+		msg := locText(bind.Language, "Подтверждение уже использовано. Проверьте статус письма.", "Already used. Check message status.")
+		if n, _ := res.RowsAffected(); n == 1 {
+			msg = locText(bind.Language, "Отправка отменена.", "Send cancelled.")
+		}
+		_, err = b.Telegram.SendMessage(ctx, bind.TelegramChatID, msg, nil)
+		return err
 	case "list":
 		cat, _ := payload["cat"].(string)
 		cursor, _ := payload["cursor"].(string)

@@ -126,7 +126,11 @@ func (c *TelegramClient) setHealth(ok bool, err error) {
 	c.proxyHealthy = ok
 	c.lastCheck = time.Now().UTC()
 	if err != nil {
-		c.lastErr = c.Redact(err.Error())
+		c.lastErr = "telegram request failed"
+		var te TGAPIError
+		if errors.As(err, &te) {
+			c.lastErr = fmt.Sprintf("telegram api %d", te.StatusCode)
+		}
 	} else {
 		c.lastErr = ""
 	}
@@ -183,7 +187,7 @@ func (c *TelegramClient) callOnce(ctx context.Context, method string, payload an
 		c.setHealth(false, errors.New("invalid telegram json response"))
 		return TGAPIError{StatusCode: resp.StatusCode, Description: "invalid response", Uncertain: sideEffect}
 	}
-	if !envelope.OK || resp.StatusCode >= 400 {
+	if !envelope.OK || resp.StatusCode >= 300 {
 		retryAfter := 0
 		if envelope.Parameters != nil && envelope.Parameters.RetryAfter > 0 {
 			retryAfter = envelope.Parameters.RetryAfter
@@ -194,11 +198,11 @@ func (c *TelegramClient) callOnce(ctx context.Context, method string, payload an
 		}
 		apiErr := TGAPIError{
 			StatusCode:  code,
-			Description: c.Redact(envelope.Description),
+			Description: "request rejected",
 			RetryAfter:  retryAfter,
 			Uncertain:   sideEffect && code >= 500,
 		}
-		if code >= 500 || code == 0 {
+		if code >= 400 || code == 0 {
 			c.setHealth(false, apiErr)
 		} else {
 			c.setHealth(true, nil)
@@ -208,7 +212,7 @@ func (c *TelegramClient) callOnce(ctx context.Context, method string, payload an
 	c.setHealth(true, nil)
 	if out != nil && len(envelope.Result) > 0 {
 		if err := json.Unmarshal(envelope.Result, out); err != nil {
-			return err
+			return TGAPIError{StatusCode: resp.StatusCode, Description: "invalid result", Uncertain: sideEffect}
 		}
 	}
 	return nil
@@ -216,8 +220,8 @@ func (c *TelegramClient) callOnce(ctx context.Context, method string, payload an
 
 func backoffWithJitter(attempt int, retryAfterSec int) time.Duration {
 	if retryAfterSec > 0 {
-		if retryAfterSec > 300 {
-			retryAfterSec = 300
+		if retryAfterSec > 2147483647 {
+			retryAfterSec = 2147483647
 		}
 		return time.Duration(retryAfterSec)*time.Second + time.Duration(rand.IntN(250))*time.Millisecond
 	}

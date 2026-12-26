@@ -51,3 +51,8 @@ Invoke-RestMethod http://127.0.0.1:8096/diag
 ```
 
 Ответ содержит `proxy_mode`, `proxy_target` (без логина/пароля), `telegram_reachable`, `bot_username`, счётчики `active_bindings`, `pending_notifications`, `unknown_notifications`, `dead_notifications` и обезличенную `last_telegram_error`. Пользовательский эндпоинт Core `GET /api/telegram/status` возвращает только безопасное состояние (`ok`/`unavailable`/`disabled`) и статус привязки владельца.
+
+
+## Проверки v0.6.0
+
+Приватный CA для HTTPS-прокси используется только для соединения с прокси. Конечная TLS-сессия использует системные корни. При настройке SOCKS5 с паролем анонимный режим отклоняется. Для действующего стенда используется явный HTTP CONNECT через настроенный системный прокси на loopback, без автоматического переключения на direct.

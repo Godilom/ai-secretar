@@ -158,6 +158,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (mounted) {
         setState(() {
           _telegram = tg;
+          if (tg?.activeTokenExpiresAt == null) _pendingTgToken = null;
           _tgError = null;
         });
       }
@@ -1064,8 +1065,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   const SizedBox(height: 4),
                   Text(
                     _s.t(
-                      'Каналы: Web/Desktop/Android активны · Telegram отключён до отдельного адаптера.',
-                      'Channels: Web/Desktop/Android active · Telegram disabled until dedicated adapter.',
+                      'Состояние бота и привязка аккаунта доступны в разделе Telegram.',
+                      'Check the Telegram section for bot status and account linking.',
                     ),
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: scheme.onSurfaceVariant,
@@ -1249,8 +1250,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           Text(
             configured
                 ? _s.t(
-                    'Уведомления и команды в Telegram используют настройки выше (вкл/выкл, «Только срочные», тихие часы). Переписка с ботом не имеет сквозного шифрования — пароли, секреты и полные тексты не передаются. Прокси настраивается оператором на сервере.',
-                    'Telegram notifications follow your settings above (enabled, urgent only, quiet hours). Bot chats are not E2E encrypted — passwords, secrets and full bodies are never sent. Proxy is configured by the operator on the server.',
+                    'Уведомления и команды в Telegram используют настройки выше (вкл/выкл, «Только срочные», тихие часы). Переписка с ботом не имеет сквозного шифрования — предпросмотр содержит адреса и текст ответа. Не включайте секреты в черновик. Прокси настраивается оператором на сервере.',
+                    'Telegram notifications follow your settings above (enabled, urgent only, quiet hours). Bot chats are not E2E encrypted — previews include addresses and the reply text. Keep secrets out of drafts. Proxy is configured by the operator on the server.',
                   )
                 : _s.t(
                     'Telegram-микросервис не настроен на сервере. Основное приложение, почта и календарь работают полностью независимо от Telegram.',

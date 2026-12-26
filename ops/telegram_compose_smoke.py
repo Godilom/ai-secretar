@@ -54,6 +54,7 @@ def verify_telegram_compose() -> None:
             assert not any(n.endswith("calendar_internal") for n in nets), f"telegram must NOT attach to calendar_internal: {nets}"
             assert not any(n.endswith("_private") for n in nets), f"telegram must NOT attach to private: {nets}"
 
+            assert nets == {project + "_telegram_internal", project + "_telegram_egress"}, nets
             # 3. Strict volume isolation: ONLY telegram_data (NO core_data, NO calendar_data).
             mounts = [m.get("Name", "") for m in info.get("Mounts", [])]
             assert any(m.endswith("telegram_data") for m in mounts), f"missing telegram_data mount: {mounts}"

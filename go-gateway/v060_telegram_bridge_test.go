@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -164,6 +165,13 @@ func TestV060TelegramBridgeAuthLinkingIsolationAndSendSafety(t *testing.T) {
 		_ = json.Unmarshal(r.Body.Bytes(), &out)
 		return r.Code, out.BindingID
 	}
+	for _, query := range []string{"limit=1&limit=2", "x=bad;limit=2"} {
+		r := httptest.NewRecorder()
+		handler.ServeHTTP(r, signedTGRequest(t, tgKey, "GET", "/api/internal/telegram/bindings/active?"+query, nil, []string{tgScopeRead}, "", 0, 0, ""))
+		if r.Code != 400 {
+			t.Fatal("ambiguous query", r.Code)
+		}
+	}
 	fixedNonce := strings.Repeat("9", 32)
 	st, bind1 := redeem(code1, 1001, fixedNonce)
 	if st != 200 || bind1 == "" {
@@ -186,7 +194,22 @@ func TestV060TelegramBridgeAuthLinkingIsolationAndSendSafety(t *testing.T) {
 	if st2 != 200 || bind2 == "" {
 		t.Fatalf("redeem owner 2 failed: %d", st2)
 	}
-	st3, bind3 := redeem(code3, 3003, "")
+	type result struct {
+		code    int
+		binding string
+	}
+	results := make(chan result, 2)
+	for i := 0; i < 2; i++ {
+		go func() { code, id := redeem(code3, 3003, ""); results <- result{code, id} }()
+	}
+	one, two := <-results, <-results
+	if two.code == 200 {
+		one, two = two, one
+	}
+	if two.code == 200 {
+		t.Fatal("duplicate redemption")
+	}
+	st3, bind3 := one.code, one.binding
 	if st3 != 200 || bind3 == "" {
 		t.Fatalf("redeem owner 3 failed: %d", st3)
 	}
@@ -392,4 +415,21 @@ func TestV060UrgencyAfterAnalysisAndQuietHoursOutbox(t *testing.T) {
 			t.Fatalf("expected all events suppressed during quiet hours, got important=true for %+v", ev)
 		}
 	}
+}
+
+func TestReviewV060Migration(t *testing.T) {
+	d := t.TempDir()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for _, v := range []int{11, 12, 12} {
+		if err = migrateGateway(context.Background(), db, d, gatewayMigrations[:v]); err != nil {
+			t.Fatal(err)
+		}
+		migrationScalar(t, db, v, "PRAGMA user_version")
+	}
+	migrationScalar(t, db, 0, "SELECT count(*) FROM telegram_bindings")
 }

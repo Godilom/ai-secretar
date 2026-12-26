@@ -19,7 +19,7 @@ flowchart LR
    - Отдельный Go-модуль (`telegram-adapter/`), отдельный процесс и отдельный Docker-контейнер (`profiles: [telegram]`).
    - Собственная SQLite-база (`telegram.db`, `PRAGMA application_id = 0x41495354`, `user_version = 1`, WAL, `foreign_keys = ON`).
    - Отдельный том `telegram_data` (без доступа к `core_data` и `calendar_data`).
-   - Отдельная внутренняя сеть `telegram_internal` к Core и `egress` к Telegram Bot API/прокси (без доступа к `private`, `calendar_internal` и без публикации портов на хост).
+   - Отдельная внутренняя сеть `telegram_internal` к Core и `telegram_egress` к Telegram Bot API/прокси (без доступа к `private`, `calendar_internal` и без публикации портов на хост).
    - Никаких `AGENT_API_KEY`, `CALENDAR_API_KEY`, `MAIL_CREDENTIALS_KEY` или пользовательских Bearer-токенов в окружении `telegram-adapter`.
    - Core, Agent и Calendar не получают `TELEGRAM_BOT_TOKEN` и `TELEGRAM_PROXY_URL`.
 3. **Защита от внешнего доступа к внутреннему API:**
@@ -75,3 +75,8 @@ flowchart LR
    - Учитываются серверные настройки `notifications.enabled`, `urgent_only`, `quiet_hours`, IANA timezone и язык, включая срочность, вычисленную после асинхронного ИИ-анализа (`message.analyzed`).
    - В уведомлениях передаются только минимальные метаданные (отправитель, тема, статус) — без полного текста писем и без секретов, с учётом отсутствия сквозного шифрования в ботах Telegram.
    - При сетевом обрыве после записи запроса `sendMessage` доставка переводится в статус `unknown` (без слепого дублирования), а при исчерпании попыток или блокировке бота пользователем — в `dead`.
+
+
+## Границы локального запуска
+
+В Compose Telegram имеет отдельную сеть выхода telegram_egress. На Windows процессы работают от одного пользователя. Разделение переменных окружения и каталогов не запрещает другому процессу того же пользователя чтение файлов. Для строгой изоляции используйте разные OS identities или проверенный контейнерный контур. Доставка резервируется как unknown до записи в сеть. Перед ней проверяется текущая привязка через Core. Ограничения входящих команд описаны в [приёмке](REVIEW_V0.6.0.md).
