@@ -10,6 +10,7 @@ import time
 from file_security import protect
 
 DATABASES = {"core": "secretary.db", "calendar": "calendar.db"}
+OPTIONAL_DATABASES = {"telegram": "telegram.db"}
 
 
 def digest(path):
@@ -36,11 +37,22 @@ def copy_db(source, target):
             integrity(writer)
 
 
-def transfer(mode, core, calendar, destination):
+def transfer(mode, core, calendar, destination, telegram=None):
     sources = {"core": core, "calendar": calendar}
+    active_dbs = dict(DATABASES)
+    if telegram is not None and Path(telegram).is_file():
+        sources["telegram"] = Path(telegram)
+        active_dbs["telegram"] = OPTIONAL_DATABASES["telegram"]
     destination = destination.resolve()
     if mode == "restore":
         manifest = json.loads((core.parent.parent / "manifest.json").read_text(encoding="utf8"))
+        if "telegram" in manifest.get("sha256", {}) and "telegram" not in sources:
+            cand = core.parent.parent / "telegram/telegram.db"
+            if cand.is_file():
+                sources["telegram"] = cand
+                active_dbs["telegram"] = OPTIONAL_DATABASES["telegram"]
+            else:
+                raise FileNotFoundError("Missing telegram SQLite database listed in manifest")
     for label, source in sources.items():
         if not source.is_file():
             raise FileNotFoundError(f"Missing {label} SQLite database")
@@ -50,7 +62,7 @@ def transfer(mode, core, calendar, destination):
     destination.mkdir(mode=0o700)
     protect(destination,directory=True)
     hashes = {}
-    for label, filename in DATABASES.items():
+    for label, filename in active_dbs.items():
         child = destination / label
         child.mkdir(mode=0o700)
         protect(child,directory=True)
@@ -72,9 +84,10 @@ def main():
     cli.add_argument("mode", choices=["backup", "restore"])
     cli.add_argument("--core", type=Path, required=True)
     cli.add_argument("--calendar", type=Path, required=True)
+    cli.add_argument("--telegram", type=Path, default=None)
     cli.add_argument("--destination", type=Path, required=True)
     args = cli.parse_args()
-    transfer(args.mode, args.core, args.calendar, args.destination)
+    transfer(args.mode, args.core, args.calendar, args.destination, telegram=args.telegram)
 
 
 if __name__ == "__main__":

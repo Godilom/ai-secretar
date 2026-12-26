@@ -8,6 +8,7 @@ services:
     networks:
       private: {}
       calendar_internal: {}
+      telegram_internal: {}
       egress: {}
       tls_ingress:
         ipv4_address: "${TLS_CORE_IP:-10.254.233.3}"

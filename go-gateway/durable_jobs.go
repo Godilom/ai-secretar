@@ -257,7 +257,10 @@ func (q *jobQueue) recoverTx(ctx context.Context, tx *sql.Tx, now int64) error {
 	rows, err := tx.QueryContext(ctx, `SELECT `+jobColumns+` FROM durable_jobs j
 		WHERE ((status='running' AND lease_until<=?) OR
 		(status IN ('pending','retrying') AND (cancel_requested=1 OR
-			(session_hash<>'' AND NOT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=j.session_hash AND s.user_id=j.owner_id AND s.expires_at>? AND s.auth_version=u.auth_version))))) AND (?='' OR EXISTS(SELECT 1 FROM users u WHERE u.id=j.owner_id AND u.login=?))
+			(session_hash<>'' AND NOT (
+				EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=j.session_hash AND s.user_id=j.owner_id AND s.expires_at>? AND s.auth_version=u.auth_version)
+				OR EXISTS(SELECT 1 FROM telegram_bindings b JOIN users u ON u.id=b.owner_id WHERE ('tg:' || b.binding_id)=j.session_hash AND b.owner_id=j.owner_id AND b.revoked_at=0 AND b.auth_version=u.auth_version)
+			))))) AND (?='' OR EXISTS(SELECT 1 FROM users u WHERE u.id=j.owner_id AND u.login=?))
 		ORDER BY id LIMIT 100`, now, now/1000, q.ownerFilter, q.ownerFilter)
 	if err != nil {
 		return err
@@ -312,7 +315,10 @@ func (q *jobQueue) claim(ctx context.Context, worker string) (durableJob, error)
 			(status='running' AND lease_until<=?)
 			OR (status IN ('pending','retrying') AND (
 				cancel_requested=1
-				OR (session_hash<>'' AND NOT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=j.session_hash AND s.user_id=j.owner_id AND s.expires_at>? AND s.auth_version=u.auth_version))
+				OR (session_hash<>'' AND NOT (
+					EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=j.session_hash AND s.user_id=j.owner_id AND s.expires_at>? AND s.auth_version=u.auth_version)
+					OR EXISTS(SELECT 1 FROM telegram_bindings b JOIN users u ON u.id=b.owner_id WHERE ('tg:' || b.binding_id)=j.session_hash AND b.owner_id=j.owner_id AND b.revoked_at=0 AND b.auth_version=u.auth_version)
+				))
 				OR (run_at<=? AND attempts<max_attempts
 					AND (account_id IS NULL OR NOT EXISTS(SELECT 1 FROM durable_jobs k WHERE k.owner_id=j.owner_id AND k.account_id=j.account_id AND k.status='running')))
 			))
@@ -335,7 +341,9 @@ func (q *jobQueue) claim(ctx context.Context, worker string) (durableJob, error)
 	j, err := scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM durable_jobs j
 		WHERE status IN ('pending','retrying') AND run_at<=? AND cancel_requested=0 AND attempts<max_attempts
 		AND (?='' OR EXISTS(SELECT 1 FROM users u WHERE u.id=j.owner_id AND u.login=?))
-		AND (session_hash='' OR EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=j.session_hash AND s.user_id=j.owner_id AND s.expires_at>? AND s.auth_version=u.auth_version))
+		AND (session_hash='' OR
+			EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=j.session_hash AND s.user_id=j.owner_id AND s.expires_at>? AND s.auth_version=u.auth_version)
+			OR EXISTS(SELECT 1 FROM telegram_bindings b JOIN users u ON u.id=b.owner_id WHERE ('tg:' || b.binding_id)=j.session_hash AND b.owner_id=j.owner_id AND b.revoked_at=0 AND b.auth_version=u.auth_version))
 		AND (account_id IS NULL OR NOT EXISTS(SELECT 1 FROM durable_jobs k WHERE k.owner_id=j.owner_id AND k.account_id=j.account_id AND k.status='running'))
 		ORDER BY (SELECT count(*) FROM durable_jobs k WHERE k.owner_id=j.owner_id AND k.status='running'),priority DESC,run_at,id LIMIT 1`, now, q.ownerFilter, q.ownerFilter, now/1000))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -392,7 +400,10 @@ func (q *jobQueue) finish(ctx context.Context, j durableJob, out jobOutcome) err
 	}
 	if j.SessionHash != "" && !unsafeOnExpiry(j.Kind) {
 		var valid int
-		err = tx.QueryRowContext(ctx, `SELECT count(*) FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.user_id=? AND s.expires_at>? AND s.auth_version=u.auth_version`, j.SessionHash, j.OwnerID, now/1000).Scan(&valid)
+		err = tx.QueryRowContext(ctx, `SELECT
+			(SELECT count(*) FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.user_id=? AND s.expires_at>? AND s.auth_version=u.auth_version)
+			+ (SELECT count(*) FROM telegram_bindings b JOIN users u ON u.id=b.owner_id WHERE ('tg:' || b.binding_id)=? AND b.owner_id=? AND b.revoked_at=0 AND b.auth_version=u.auth_version)`,
+			j.SessionHash, j.OwnerID, now/1000, j.SessionHash, j.OwnerID).Scan(&valid)
 		if err != nil {
 			return err
 		}

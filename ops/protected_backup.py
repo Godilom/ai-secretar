@@ -20,7 +20,7 @@ from snapshot import transfer
 MAGIC = b"AISEC-BACKUP-1\0"
 MAX_BYTES = 128 * 1024**2
 REQUIRED = {"core/secretary.db", "calendar/calendar.db", "manifest.json", "instance.env"}
-OPTIONAL = {"mail-keyring.json", "tls/server.pem", "tls/server.key", "tls/ca.pem"}
+OPTIONAL = {"telegram/telegram.db", "mail-keyring.json", "tls/server.pem", "tls/server.key", "tls/ca.pem"}
 ENV_PATH_MAP = {
     "MAIL_KEYRING_FILE": "mail-keyring.json",
     "TLS_CERT_FILE": "tls/server.pem",
@@ -109,6 +109,8 @@ def backup(instance, config, keyfile, output, keyring=None):
         conf.get("MAIL_CREDENTIALS_KEY", ""),
         conf.get("AGENT_API_KEY", ""),
         conf.get("CALENDAR_API_KEY", ""),
+        conf.get("TELEGRAM_SERVICE_KEY", ""),
+        conf.get("TELEGRAM_BOT_TOKEN", ""),
     ]
     if keyring:
         if keyring.resolve() == keyfile.resolve():
@@ -121,7 +123,10 @@ def backup(instance, config, keyfile, output, keyring=None):
 
     core_db = instance / "core/secretary.db"
     cal_db = instance / "calendar/calendar.db"
+    tg_db = instance / "telegram/telegram.db"
     files = [core_db, cal_db, config]
+    if tg_db.is_file():
+        files.append(tg_db)
     if keyring:
         files.append(keyring)
     tlsfiles = {}
@@ -139,13 +144,15 @@ def backup(instance, config, keyfile, output, keyring=None):
             root = Path(temporary)
             protect(root, directory=True)
             snapshot = root / "snapshot"
-            transfer("backup", core_db, cal_db, snapshot)
+            transfer("backup", core_db, cal_db, snapshot, telegram=tg_db if tg_db.is_file() else None)
             sources = {
                 "core/secretary.db": snapshot / "core/secretary.db",
                 "calendar/calendar.db": snapshot / "calendar/calendar.db",
                 "manifest.json": snapshot / "manifest.json",
                 "instance.env": config,
             }
+            if (snapshot / "telegram/telegram.db").is_file():
+                sources["telegram/telegram.db"] = snapshot / "telegram/telegram.db"
             if keyring:
                 sources["mail-keyring.json"] = keyring
             sources.update(tlsfiles)
@@ -208,13 +215,17 @@ def restore(source, keyfile, destination):
                 target = root / name
                 target.parent.mkdir(mode=0o700, exist_ok=True)
                 save_new(target, raw)
-            transfer("restore", root / "core/secretary.db", root / "calendar/calendar.db", staging)
+            tg_restored = root / "telegram/telegram.db"
+            transfer("restore", root / "core/secretary.db", root / "calendar/calendar.db", staging, telegram=tg_restored if tg_restored.is_file() else None)
             protect(staging, directory=True)
             for label in ("core", "calendar"):
                 protect(staging / label, directory=True)
                 protect(staging / label / ("secretary.db" if label == "core" else "calendar.db"))
+            if (staging / "telegram/telegram.db").is_file():
+                protect(staging / "telegram", directory=True)
+                protect(staging / "telegram/telegram.db")
             restored_set = set(extracted.keys())
-            for name in restored_set & ({"instance.env"} | OPTIONAL):
+            for name in restored_set & ({"instance.env"} | (OPTIONAL - {"telegram/telegram.db"})):
                 target = staging / name
                 target.parent.mkdir(mode=0o700, exist_ok=True)
                 protect(target.parent, directory=True)

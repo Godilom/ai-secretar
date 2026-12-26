@@ -31,7 +31,7 @@ func validateServiceConfig(cfg Config, addr string) error {
 	if cfg.Interval <= 0 {
 		return errors.New("CHECK_INTERVAL must be positive")
 	}
-	for _, key := range []string{"AGENT_URL", "OLLAMA_URL", "CALENDAR_URL"} {
+	for _, key := range []string{"AGENT_URL", "OLLAMA_URL", "CALENDAR_URL", "TELEGRAM_ADAPTER_URL"} {
 		value := os.Getenv(key)
 		if value == "" {
 			continue
@@ -139,6 +139,11 @@ func (s *integrationState) diagnose(w http.ResponseWriter, r *http.Request, app 
 	} else {
 		states["calendar"] = "blocked"
 	}
+	if tgURL := strings.TrimRight(strings.TrimSpace(os.Getenv("TELEGRAM_ADAPTER_URL")), "/"); tgURL != "" && len(strings.TrimSpace(os.Getenv("TELEGRAM_SERVICE_KEY"))) >= 32 {
+		endpoints["telegram"] = tgURL + "/readyz"
+	} else {
+		states["telegram"] = "disabled"
+	}
 	if app.ScopedEvents != nil {
 		states["events"] = "volatile"
 		if app.outboxStore != nil {
@@ -184,9 +189,11 @@ func operationalHandler(app *App, state *integrationState, cfg Config) http.Hand
 		mux.Handle("/", http.FileServer(http.Dir(dir)))
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		isInternalTG := strings.HasPrefix(r.URL.Path, "/api/internal/telegram/") && len(strings.TrimSpace(os.Getenv("TELEGRAM_SERVICE_KEY"))) >= 32
 		if publicOrigin() != "" && !secureRequest(r) {
 			remote, _, _ := net.SplitHostPort(r.RemoteAddr)
-			if !net.ParseIP(remote).IsLoopback() || (r.URL.Path != "/readyz" && r.URL.Path != "/livez") {
+			allowContainerTG := isInternalTG && os.Getenv("SECRETARY_CONTAINER") == "1"
+			if !allowContainerTG && (!net.ParseIP(remote).IsLoopback() || (r.URL.Path != "/readyz" && r.URL.Path != "/livez" && !isInternalTG)) {
 				drainBody(r)
 				http.Error(w, "HTTPS required", 403)
 				return
@@ -201,7 +208,8 @@ func operationalHandler(app *App, state *integrationState, cfg Config) http.Hand
 		if err != nil {
 			host = r.Host
 		}
-		if host != "localhost" && host != "127.0.0.1" && host != "[::1]" && host != "::1" && !(secureRequest(r) && publicOrigin() == "https://"+r.Host) {
+		allowContainerCoreHost := isInternalTG && os.Getenv("SECRETARY_CONTAINER") == "1" && host == "core"
+		if !allowContainerCoreHost && host != "localhost" && host != "127.0.0.1" && host != "[::1]" && host != "::1" && !(secureRequest(r) && publicOrigin() == "https://"+r.Host) {
 			drainBody(r)
 			http.Error(w, "local host required", http.StatusForbidden)
 			return

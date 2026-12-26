@@ -18,7 +18,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-const appVersion = "0.5.3"
+const appVersion = "0.6.0"
 
 func sanitizeDeviceLabel(raw, userAgent string) string {
 	label := strings.TrimSpace(cleanText(raw))
@@ -605,7 +605,7 @@ func shouldNotifyImportant(ctx context.Context, tx *sql.Tx, owner int64, eventTy
 	if notif.QuietHoursEnabled && isWithinQuietHours(now, tz, notif.QuietHoursStart, notif.QuietHoursEnd) {
 		return false
 	}
-	if notif.UrgentOnly && eventType == "message.received" {
+	if notif.UrgentOnly && (eventType == "message.received" || eventType == "message.analyzed") {
 		var urgency string
 		if err := tx.QueryRowContext(ctx, `SELECT urgency FROM messages WHERE owner_id=? AND id=?`, owner, aggregateID).Scan(&urgency); err != nil {
 			return false

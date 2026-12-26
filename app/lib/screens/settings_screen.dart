@@ -63,9 +63,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _newPass = TextEditingController();
 
   bool _saving = false;
+  bool _tgBusy = false;
   List<SessionInfo> _sessions = const [];
   BackupStatus? _backup;
   Map<String, String> _systemStatus = const {};
+  TelegramStatus? _telegram;
+  TelegramLinkToken? _pendingTgToken;
+  String? _tgError;
   String? _error;
   String? _loadError;
 
@@ -149,6 +153,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
       widget.api.systemStatus,
       (v) => setState(() => _systemStatus = v),
     );
+    try {
+      final tg = await widget.api.telegramStatus();
+      if (mounted) {
+        setState(() {
+          _telegram = tg;
+          _tgError = null;
+        });
+      }
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _tgError = e.message);
+    } catch (_) {
+      // Telegram integration is strictly optional; do not fail settings screen.
+    }
     if (mounted) {
       setState(
         () => _loadError = failed.isEmpty
@@ -864,6 +881,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             const SizedBox(height: 12),
 
+            // 10b. Telegram (изолированный микросервис)
+            _buildTelegramSection(theme),
+            const SizedBox(height: 12),
+
             // 11. Безопасность
             SectionCard(
               icon: Icons.shield_outlined,
@@ -1088,6 +1109,249 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  Future<void> _generateTelegramLink() async {
+    setState(() {
+      _tgBusy = true;
+      _tgError = null;
+    });
+    try {
+      final tok = await widget.api.createTelegramLinkToken();
+      final status = await widget.api.telegramStatus();
+      if (!mounted) return;
+      setState(() {
+        _pendingTgToken = tok;
+        if (status != null) _telegram = status;
+      });
+      _toast(
+        _s.t(
+          'Одноразовый код привязки создан (действует 10 мин)',
+          'One-time link code generated (valid 10 min)',
+        ),
+      );
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _tgError = e.message);
+    } finally {
+      if (mounted) setState(() => _tgBusy = false);
+    }
+  }
+
+  Future<void> _unlinkTelegram() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(_s.t('Отключить Telegram?', 'Disconnect Telegram?')),
+        content: Text(
+          _s.t(
+            'Текущая привязка и незавершённые команды бота будут немедленно отозваны.',
+            'Your current Telegram link and pending bot confirmations will be revoked immediately.',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(_s.cancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(_s.t('Отключить', 'Disconnect')),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() {
+      _tgBusy = true;
+      _tgError = null;
+    });
+    try {
+      await widget.api.unlinkTelegram();
+      final status = await widget.api.telegramStatus();
+      if (!mounted) return;
+      setState(() {
+        _pendingTgToken = null;
+        if (status != null) _telegram = status;
+      });
+      _toast(_s.t('Telegram отключён', 'Telegram disconnected'));
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _tgError = e.message);
+    } finally {
+      if (mounted) setState(() => _tgBusy = false);
+    }
+  }
+
+  Widget _buildTelegramSection(ThemeData theme) {
+    final tg = _telegram;
+    final configured = tg?.configured ?? false;
+    final linked = tg?.linked ?? false;
+    final svc = tg?.serviceStatus ?? _systemStatus['telegram'] ?? 'disabled';
+    final botName = (tg?.botUsername ?? '').isNotEmpty
+        ? '@${tg!.botUsername}'
+        : _s.t('не задан', 'not set');
+    final svcLabel = switch (svc) {
+      'ok' => _s.t('Сервис: активен', 'Service: active'),
+      'unavailable' => _s.t('Сервис: недоступен', 'Service: unavailable'),
+      _ => _s.t('Сервис: отключён', 'Service: disabled'),
+    };
+    final linkColors = statusColors(
+      context,
+      linked ? 'ok' : (configured ? 'warn' : 'neutral'),
+    );
+    final svcColors = statusColors(
+      context,
+      svc == 'ok' ? 'ok' : (svc == 'unavailable' ? 'error' : 'neutral'),
+    );
+    return SectionCard(
+      icon: Icons.send_outlined,
+      title: 'Telegram',
+      trailing: Pill(
+        label: linked
+            ? _s.t('Подключён', 'Linked')
+            : _s.t('Не подключён', 'Not linked'),
+        bg: linkColors.$1,
+        fg: linkColors.$2,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              Pill(label: svcLabel, bg: svcColors.$1, fg: svcColors.$2),
+              Chip(
+                avatar: const Icon(Icons.smart_toy_outlined, size: 16),
+                label: Text('${_s.t('Бот', 'Bot')}: $botName'),
+              ),
+            ],
+          ),
+          if (tg?.relinkRequired == true) ...[
+            const SizedBox(height: 8),
+            InlineAlert(
+              title: _s.t(
+                'Требуется перепривязка Telegram',
+                'Telegram re-link required',
+              ),
+              message: _s.t(
+                'Прежняя привязка отозвана после смены пароля или выхода со всех устройств.',
+                'Previous binding was revoked after password change or sign-out everywhere.',
+              ),
+            ),
+          ],
+          if (_tgError != null) ...[
+            const SizedBox(height: 8),
+            InlineAlert(message: _tgError!),
+          ],
+          const SizedBox(height: 8),
+          Text(
+            configured
+                ? _s.t(
+                    'Уведомления и команды в Telegram используют настройки выше (вкл/выкл, «Только срочные», тихие часы). Переписка с ботом не имеет сквозного шифрования — пароли, секреты и полные тексты не передаются. Прокси настраивается оператором на сервере.',
+                    'Telegram notifications follow your settings above (enabled, urgent only, quiet hours). Bot chats are not E2E encrypted — passwords, secrets and full bodies are never sent. Proxy is configured by the operator on the server.',
+                  )
+                : _s.t(
+                    'Telegram-микросервис не настроен на сервере. Основное приложение, почта и календарь работают полностью независимо от Telegram.',
+                    'Telegram microservice is not configured on this server. Mail, calendar and this app work completely independently.',
+                  ),
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+          if (configured) ...[
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.icon(
+                  onPressed: _tgBusy ? null : _generateTelegramLink,
+                  icon: const Icon(Icons.link, size: 18),
+                  label: Text(
+                    linked
+                        ? _s.t('Перепривязать Telegram', 'Re-link Telegram')
+                        : _s.t('Подключить Telegram', 'Connect Telegram'),
+                  ),
+                ),
+                if (linked)
+                  OutlinedButton.icon(
+                    onPressed: _tgBusy ? null : _unlinkTelegram,
+                    icon: const Icon(Icons.link_off, size: 18),
+                    label: Text(_s.t('Отключить', 'Disconnect')),
+                  ),
+                OutlinedButton.icon(
+                  onPressed: _tgBusy ? null : _loadAux,
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: Text(_s.t('Обновить статус', 'Refresh status')),
+                ),
+              ],
+            ),
+          ],
+          if (_pendingTgToken != null) ...[
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHighest.withValues(
+                  alpha: 0.45,
+                ),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: theme.colorScheme.outlineVariant),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _s.t(
+                      'Одноразовый код привязки (действует 10 мин, не передавайте другим):',
+                      'One-time link code (valid 10 min, do not share):',
+                    ),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  SelectableText(
+                    _pendingTgToken!.deepLink.isNotEmpty
+                        ? _pendingTgToken!.deepLink
+                        : '/start ${_pendingTgToken!.code}',
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 13,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: () {
+                          final val = _pendingTgToken!.deepLink.isNotEmpty
+                              ? _pendingTgToken!.deepLink
+                              : '/start ${_pendingTgToken!.code}';
+                          Clipboard.setData(ClipboardData(text: val));
+                          _toast(
+                            _s.t('Ссылка/код скопированы', 'Link/code copied'),
+                          );
+                        },
+                        icon: const Icon(Icons.copy, size: 16),
+                        label: Text(
+                          _pendingTgToken!.deepLink.isNotEmpty
+                              ? _s.t('Скопировать ссылку', 'Copy link')
+                              : _s.t('Скопировать команду', 'Copy command'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }

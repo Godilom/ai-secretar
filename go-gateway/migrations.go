@@ -32,6 +32,7 @@ var gatewayMigrations = []gatewayMigration{
 	{"user experience settings and session device labels", migrateUserExperience},
 	{"stable instance and session identifiers", migrateSecurityReliability},
 	{"mail sync cursors, attachments, calendar reconciliation and dlq archive", migrateMailCalendarReliability},
+	{"isolated telegram bindings, link tokens, service nonces and command idempotency", migrateTelegramIntegration},
 }
 
 const gatewayApplicationID = 0x41495347 // AISG

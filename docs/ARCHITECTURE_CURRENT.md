@@ -1,14 +1,16 @@
-# Как устроен ИИ-секретарь сегодня (v0.5.3)
+# Как устроен ИИ-секретарь сегодня (v0.6.0)
 
-Срез `feature/v0.5.3-mail-calendar-reliability` от `review/v0.5.2` (`a9b7c8d`). Ниже показаны фактические границы доверия, контуры выполнения и схемы хранения.
+Срез `feature/v0.6.0-telegram-microservice` от `review/v0.5.3` (`00039b9`). Ниже показаны фактические границы доверия, контуры выполнения и схемы хранения.
 
 ```mermaid
 flowchart LR
-  UI["Flutter Web / Desktop / Android\n(WorkspaceShell + Pagination + Attachments + Reconcile + 14 Settings)"] -->|HTTPS same-origin Web / native Bearer| Proxy["TLS reverse proxy (Compose HTTPS) / Core TLS (native)"]
+  UI["Flutter Web / Desktop / Android\n(WorkspaceShell + Pagination + Attachments + Reconcile + Telegram Settings)"] -->|HTTPS same-origin Web / native Bearer| Proxy["TLS reverse proxy (Compose HTTPS, blocks /api/internal/*) / Core TLS (native)"]
   Proxy -->|REST + Outbox cursor/ACK| Core
-  subgraph Core["go-gateway (Core Go :8080, SQLite v11 WAL)"]
-    API["Owner-scoped REST API\n(Auth, Setup, Mail/Pagination/Attachments, Calendar/Reconcile, Accounts, Jobs/DLQ Archive, Settings, Backup)"] --> DB[("secretary.db (v11)\ndurable_jobs / durable_jobs_archive / outbox / messages / message_attachments\ncalendar_reconciliations / calendar_operations / accounts / sessions / user_settings")]
-    Sched["Multi-User Scheduler\n(fair per-owner, backfill + incremental UID sync)"] --> DB
+  TGAPI["Telegram Bot API"] <-->|"Direct or fail-closed Proxy (HTTP/HTTPS/SOCKS5)"| TG["telegram-adapter (Go :8096, optional)\nSQLite v1 (telegram.db)"]
+  TG -->|"AISec-Telegram-V1 HMAC + nonce + scopes"| Core
+  subgraph Core["go-gateway (Core Go :8080, SQLite v12 WAL)"]
+    API["Owner-scoped REST API + /api/internal/telegram/*"] --> DB[("secretary.db (v12)\ndurable_jobs / outbox / messages / accounts / sessions / telegram_bindings")]
+    Sched["Multi-User Scheduler"] --> DB
     Workers["Durable Workers\n(atomic lease + fencing + heartbeat + DLQ archive)"] <--> DB
   end
   Workers -->|HMAC + nonce + owner scope| Cal["calendar-mcp (Go :8095)\ninternal network only"]
@@ -22,7 +24,7 @@ flowchart LR
 
 - **`go-gateway` (Core, единый владелец бизнес-состояния и сессий):**
   - Управляет пользователями, сессиями с `device_label` и отзывом (`GET /api/sessions` и `DELETE /api/sessions/{id}`, `POST /api/security/change-password`, `POST /api/logout-all`), первичным созданием владельца в локальном однопользовательском экземпляре по одноразовому коду с TTL 15 минут. `session_id` и `device_id` хранятся явно; `server_identity` определяет экземпляр.
-  - Владеет транзакционной схемой SQLite `v11` (`PRAGMA user_version = 11`, WAL, `MaxOpenConns(1)`, `foreign_keys = ON`).
+  - Владеет транзакционной схемой SQLite `v12` (`PRAGMA user_version = 12`, WAL, `MaxOpenConns(1)`, `foreign_keys = ON`).
   - Выполняет фоновые операции через `durable_jobs` и `job_attempts` с атомарным захватом lease, heartbeat, fencing старых воркеров, backoff с jitter, отменой и DLQ.
   - Публикует owner-scoped события в `outbox_events` / `outbox_deliveries` в тех же транзакциях, а при чтении применяет к флагу important настройки `notifications.enabled`, `urgent_only` и `quiet_hours` в IANA часовом поясе владельца.
   - Шифрует учётные данные почтовых аккаунтов (AES-256-GCM с `MAIL_CREDENTIALS_KEY`), применяет SSRF-защиту и никогда не передаёт почтовые секреты в Agent, Calendar MCP или UI.
@@ -41,7 +43,8 @@ flowchart LR
 
 | Хранилище | Версия | Основные таблицы и гарантии |
 |---|---|---|
-| Core SQLite (`secretary.db`) | **v11** | `users`, `sessions`, `server_identity`, `owner_client_keys`, `user_settings`, `mail_accounts` (+`sync_mode`, `initial_backfill_days`, `sent_folder`, `trusted_auth_hosts`), `mail_account_sync_state` (+backfill cursors), `messages` (+`is_unread`, `remote_deleted`, `sent_message_id`, `auth_results_json`, `attachment_count`), `message_attachments`, `calendar_reconciliations`, `calendar_operations`, `durable_jobs`, `durable_jobs_archive`, `job_attempts`, `outbox_*`, `message_calendar_links`, legacy `emails`/`processed_uids` (сохранены без удаления). |
+| Core SQLite (`secretary.db`) | **v12** | Все таблицы `v11` + `telegram_link_tokens` (SHA-256 хеш), `telegram_bindings` (привязка к `auth_version` и `binding_id`), `telegram_service_nonces`, `telegram_command_idempotency`. |
+| Telegram SQLite (`telegram.db`) | **v1** | Изолированное хранилище `telegram-adapter`: `adapter_state`, `adapter_bindings`, `telegram_updates`, `notification_deliveries`, `delivery_attempts`, `callback_tokens`. Без доступа к Core/Calendar БД и почтовым секретам. |
 | Calendar SQLite (`calendar.db`) | **v2** | `events` (с `owner_id`, IANA timezone, revision, source/source_ref, идемпотентностью), `calendar_legacy_adoptions`, `calendar_service_nonces`, `calendar_idempotency`. |
 | Клиент | — | Windows DPAPI и Android Keystore через flutter_secure_storage для токенов и черновиков. Web токен и ключ черновика только в памяти, AES-GCM шифротекст в localStorage. Ключи черновиков в Core привязаны к owner_id. Локальные записи и курсоры имеют область (instance_id, owner_id), черновики дополнительно привязаны к login, message ID, account ID и revision. Исторические черновики изолируются до явного восстановления. |
 
@@ -76,3 +79,10 @@ TLS reverse proxy — отдельный процесс из образа Core, 
 Совпадение `authserv-id` с `trusted_auth_hosts` разрешает разбор данных для отображения. Core не устанавливает подлинность заголовка, включая сохранённые ранее записи. Для сверки отправки нужен единственный точный Message-ID, сохранённый до SMTP. При неопределённом исходе календаря проверяется намерение операции, включая источник, время и ревизию. Для обоих вариантов сверки обязателен `expected_revision`.
 
 [Приёмка v0.5.3](REVIEW_V0.5.3.md) · [Выпуск v0.5.3](RELEASE_V0.5.3.md)
+
+## Изолированный Telegram-микросервис и прокси v0.6.0
+
+- Опциональный Go-микросервис `telegram-adapter` (`telegram.db` v1, отдельный том `telegram_data`, сеть `telegram_internal`, без публикации портов) общается с Core исключительно через `AISec-Telegram-V1` (HMAC-SHA256 + replay nonce + scopes).
+- Поддерживает `direct`, `http`, `https` и `socks5` прокси без прямого fallback (`fail-closed`), соблюдает `HTTP 429` / `retry_after`, читает единый Core Durable Outbox (`message.analyzed` для срочности после анализа) и сохраняет обязательное подтверждение отправки (`preview_token`).
+
+[Выпуск v0.6.0](RELEASE_V0.6.0.md) · [Архитектура Telegram](TELEGRAM_ARCHITECTURE.md) · [Настройка](TELEGRAM_SETUP.md) · [Прокси](TELEGRAM_PROXY.md)

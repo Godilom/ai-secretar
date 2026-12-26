@@ -914,4 +914,28 @@ class ApiClient {
 
   Future<Map<String, dynamic>> backupExport() async =>
       await _send('GET', '/api/backup/export') as Map<String, dynamic>;
+
+  // --- Isolated Telegram Microservice ---
+
+  Future<TelegramStatus?> telegramStatus() async {
+    try {
+      final data = await _send('GET', '/api/telegram/status');
+      if (data is Map<String, dynamic>) {
+        return TelegramStatus.fromJson(data);
+      }
+      return null;
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) return null;
+      rethrow;
+    }
+  }
+
+  Future<TelegramLinkToken> createTelegramLinkToken() async =>
+      TelegramLinkToken.fromJson(
+        await _send('POST', '/api/telegram/link-token') as Map<String, dynamic>,
+      );
+
+  Future<void> unlinkTelegram() async {
+    await _send('POST', '/api/telegram/unlink');
+  }
 }

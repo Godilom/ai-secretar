@@ -21,6 +21,8 @@ from snapshot import transfer
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
 MODULES = {"core": "go-gateway", "calendar": "calendar-mcp"}
+OPTIONAL_MODULES = {"telegram": "telegram-adapter"}
+ALL_GO_MODULES = {**MODULES, **OPTIONAL_MODULES}
 ROOT_SETTINGS = ROOT / ".env"
 
 
@@ -53,8 +55,8 @@ def instance_env(args, stopped):
     for key in ("OWNER_LOGIN", "AGENT_API_KEY", "CALENDAR_API_KEY"):
         if not conf.get(key):
             raise ValueError(f"{key} is required in the local configuration")
-    for key in ("WEB_PORT", "NATIVE_AGENT_PORT", "NATIVE_CALENDAR_PORT"):
-        port = int(conf.get(key, {"WEB_PORT": "8080", "NATIVE_AGENT_PORT": "8090", "NATIVE_CALENDAR_PORT": "8095"}[key]))
+    for key in ("WEB_PORT", "NATIVE_AGENT_PORT", "NATIVE_CALENDAR_PORT", "NATIVE_TELEGRAM_PORT"):
+        port = int(conf.get(key, {"WEB_PORT": "8080", "NATIVE_AGENT_PORT": "8090", "NATIVE_CALENDAR_PORT": "8095", "NATIVE_TELEGRAM_PORT": "8096"}[key]))
         if not 1024 <= port <= 65535:
             raise ValueError(f"{key} must be in 1024..65535")
         conf[key] = str(port)
@@ -74,7 +76,12 @@ def instance_env(args, stopped):
         CALENDAR_ADDR="127.0.0.1:" + conf["NATIVE_CALENDAR_PORT"],
         CALENDAR_URL="http://127.0.0.1:" + conf["NATIVE_CALENDAR_PORT"] + "/mcp",
         CALENDAR_DB="calendar.db", WEB_ROOT=str(args.web_dir),
+        CORE_URL="http://127.0.0.1:" + conf["WEB_PORT"],
+        TELEGRAM_ADAPTER_ADDR="127.0.0.1:" + conf["NATIVE_TELEGRAM_PORT"],
+        TELEGRAM_DB="telegram.db",
     )
+    if conf.get("TELEGRAM_BOT_TOKEN") and len(conf.get("TELEGRAM_SERVICE_KEY", "")) >= 32:
+        env["TELEGRAM_ADAPTER_URL"] = "http://127.0.0.1:" + conf["NATIVE_TELEGRAM_PORT"]
     return env
 
 
@@ -84,13 +91,13 @@ def venv_python():
 
 def binaries(instance):
     suffix = ".exe" if WINDOWS else ""
-    return {label: instance / (label + suffix) for label in MODULES}
+    return {label: instance / (label + suffix) for label in ALL_GO_MODULES}
 
 
 def build(args):
     require_space(ROOT, 512 * 1024**2)
     for label, binary in binaries(args.instance).items():
-        run(["go", "build", "-trimpath", "-o", str(binary), "."], ROOT / MODULES[label])
+        run(["go", "build", "-trimpath", "-o", str(binary), "."], ROOT / ALL_GO_MODULES[label])
 
 
 def flutter_packages():
@@ -126,17 +133,33 @@ def supervise(args):
         env["LOCAL_OWNER_SETUP"] = "1"
         env["LOCAL_SETUP_HASH"] = hashlib.sha256(code.encode()).hexdigest()
         env["LOCAL_SETUP_EXPIRES"] = str(int(time.time()) + 900)
-    configs = {name: (args.instance / name, [str(path)]) for name, path in binaries(args.instance).items()}
+    tg_enabled = bool(env.get("TELEGRAM_BOT_TOKEN", "").strip() and len(env.get("TELEGRAM_SERVICE_KEY", "").strip()) >= 32)
+    bins = binaries(args.instance)
+    configs = {name: (args.instance / name, [str(bins[name])]) for name in MODULES}
+    if tg_enabled:
+        (args.instance / "telegram").mkdir(parents=True, exist_ok=True)
+        protect(args.instance / "telegram", directory=True)
+        configs["telegram"] = (args.instance / "telegram", [str(bins["telegram"])])
     configs["agent"] = (
         ROOT / "agent", [str(venv_python()), str(ROOT / "ops" / "agent_runner.py")]
     )
     env["PYTHONPATH"] = str(ROOT / "agent")
-    legacy_credentials = {"BOT_EMAIL", "BOT_APP_PASSWORD", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"}
+    legacy_credentials = {"BOT_EMAIL", "BOT_APP_PASSWORD", "TELEGRAM_CHAT_ID"}
+    tg_only_secrets = {"TELEGRAM_BOT_TOKEN", "TELEGRAM_PROXY_URL", "TELEGRAM_PROXY_CA_FILE", "TELEGRAM_PROXY_MODE"}
+    core_only = {"LOCAL_SETUP_HASH", "LOCAL_SETUP_EXPIRES", "LOCAL_OWNER_SETUP", "MAIL_KEYRING_FILE", "TLS_CERT_FILE", "TLS_KEY_FILE", "TLS_CA_FILE", "TRUSTED_PROXY_IP"}
     service_envs = {}
     for name in configs:
-        excluded = legacy_credentials | ({"LOCAL_SETUP_HASH", "LOCAL_SETUP_EXPIRES", "LOCAL_OWNER_SETUP", "MAIL_KEYRING_FILE", "TLS_CERT_FILE", "TLS_KEY_FILE", "TLS_CA_FILE", "PUBLIC_HTTPS_ORIGIN", "TRUSTED_PROXY_IP"} if name != "core" else set()) | ({"AGENT_API_KEY", "MAIL_CREDENTIALS_KEY"} if name == "calendar"
-                                         else ({"CALENDAR_API_KEY", "CALENDAR_URL", "MAIL_CREDENTIALS_KEY"} if name == "agent"
-                                               else set()))
+        excluded = set(legacy_credentials)
+        if name != "core":
+            excluded |= core_only
+        if name != "telegram":
+            excluded |= tg_only_secrets
+        if name == "calendar":
+            excluded |= {"AGENT_API_KEY", "MAIL_CREDENTIALS_KEY", "TELEGRAM_SERVICE_KEY"}
+        elif name == "agent":
+            excluded |= {"CALENDAR_API_KEY", "CALENDAR_URL", "MAIL_CREDENTIALS_KEY", "TELEGRAM_SERVICE_KEY"}
+        elif name == "telegram":
+            excluded |= {"AGENT_API_KEY", "CALENDAR_API_KEY", "CALENDAR_URL", "MAIL_CREDENTIALS_KEY"}
         service_envs[name] = {key: value for key, value in env.items() if key not in excluded}
     for cwd, command in configs.values():
         if not Path(command[0]).is_file():
@@ -144,6 +167,7 @@ def supervise(args):
     with lock.open("x", encoding="ascii") as marker:
         marker.write(str(os.getpid()))
     children = {}
+    started_at = {}
     try:
         stopped.unlink(missing_ok=True)
         with ExitStack() as stack:
@@ -157,11 +181,17 @@ def supervise(args):
                         if process is not None and process.poll() is None:
                             continue
                         if process is not None:
-                            logs[name].write(f"Supervisor: restarting after exit {process.returncode}\n".encode())
-                        children[name] = subprocess.Popen(
+                            uptime = time.monotonic() - started_at.get(name, time.monotonic())
+                            ts = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+                            logs[name].write(
+                                f"[{ts}] Supervisor: child={name} pid={process.pid} exited code={process.returncode} uptime={uptime:.1f}s stop_file={stopped.exists()}\n".encode()
+                            )
+                        child = subprocess.Popen(
                             command, cwd=cwd, env=service_envs[name], stdin=subprocess.DEVNULL,
                             stdout=logs[name], stderr=subprocess.STDOUT,
                         )
+                        children[name] = child
+                        started_at[name] = time.monotonic()
                     if (args.instance / "setup.pending").is_file() and reachable(args, "/readyz"):
                         (args.instance / "setup.pending").unlink(missing_ok=True)
                         (args.instance / "setup.code").unlink(missing_ok=True)
@@ -281,7 +311,7 @@ def reachable(args, route):
 
 
 def test(args):
-    for module in MODULES.values():
+    for module in ALL_GO_MODULES.values():
         run(["go", "test", "-count=1", "./..."], ROOT / module)
         run(["go", "vet", "./..."], ROOT / module)
         if args.race:
@@ -334,7 +364,8 @@ def main():
                 "OWNER_LOGIN=\n", f"OWNER_LOGIN={args.owner}\n"
             ).replace("AGENT_API_KEY=\n", f"AGENT_API_KEY={secrets.token_hex(32)}\n")
               .replace("CALENDAR_API_KEY=\n", f"CALENDAR_API_KEY={secrets.token_hex(32)}\n")
-              .replace("MAIL_CREDENTIALS_KEY=\n", f"MAIL_CREDENTIALS_KEY={secrets.token_hex(32)}\n"))
+              .replace("MAIL_CREDENTIALS_KEY=\n", f"MAIL_CREDENTIALS_KEY={secrets.token_hex(32)}\n")
+              .replace("TELEGRAM_SERVICE_KEY=\n", f"TELEGRAM_SERVICE_KEY={secrets.token_hex(32)}\n"))
     elif action == "doctor":
         print(sys.version.split()[0])
         for tool in ("go", "flutter", "docker", "ollama"):
@@ -407,11 +438,13 @@ def main():
             backup_root = Path(os.environ.get("LOCALAPPDATA", str(ROOT / ".local"))) / "AISecretaryBackups"
             backup_root.mkdir(mode=0o700, parents=True, exist_ok=True)
             destination = backup_root / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        transfer("backup", core / "secretary.db", calendar / "calendar.db", destination)
+        tg_db = None if args.legacy else (args.instance / "telegram/telegram.db")
+        transfer("backup", core / "secretary.db", calendar / "calendar.db", destination, telegram=tg_db if tg_db and tg_db.is_file() else None)
         print(destination.resolve())
     elif action == "restore":
+        tg_snap = args.snapshot / "telegram/telegram.db"
         transfer("restore", args.snapshot / "core/secretary.db",
-                 args.snapshot / "calendar/calendar.db", args.instance)
+                 args.snapshot / "calendar/calendar.db", args.instance, telegram=tg_snap if tg_snap.is_file() else None)
     elif action == "test":
         test(args)
     elif action == "verify-durable":

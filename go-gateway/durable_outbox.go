@@ -90,6 +90,10 @@ func (o *durableOutbox) read(ctx context.Context, owner, after int64, limit int)
 			if e.Important {
 				e.Text = "Получено новое письмо"
 			}
+		case "message.analyzed":
+			if e.Important {
+				e.Text = "Срочное письмо"
+			}
 		case "message.draft_ready":
 			e.Text = "Черновик готов"
 		case "message.draft_failed":
@@ -105,6 +109,8 @@ func (o *durableOutbox) read(ctx context.Context, owner, after int64, limit int)
 			switch e.Type {
 			case "message.received":
 				e.Text = "New email"
+			case "message.analyzed":
+				e.Text = "Urgent email"
 			case "message.draft_ready":
 				e.Text = "Draft ready"
 			case "message.draft_failed":
@@ -269,8 +275,11 @@ func (o *durableOutbox) prune(ctx context.Context) error {
 	if _, err = tx.ExecContext(ctx, `DELETE FROM outbox_events WHERE id<=(SELECT retained_after FROM outbox_state WHERE owner_id=outbox_events.owner_id)`); err != nil {
 		return err
 	}
-	// Expired or auth_version-revoked sessions cannot receive deliveries; preserve event history.
-	if _, err = tx.ExecContext(ctx, `DELETE FROM outbox_deliveries WHERE NOT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=outbox_deliveries.consumer AND s.user_id=outbox_deliveries.owner_id AND s.expires_at>unixepoch() AND s.auth_version=u.auth_version)`); err != nil {
+	// Expired or auth_version-revoked sessions and inactive Telegram bindings cannot receive deliveries; preserve event history.
+	if _, err = tx.ExecContext(ctx, `DELETE FROM outbox_deliveries WHERE NOT (
+		EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=outbox_deliveries.consumer AND s.user_id=outbox_deliveries.owner_id AND s.expires_at>unixepoch() AND s.auth_version=u.auth_version)
+		OR EXISTS(SELECT 1 FROM telegram_bindings b JOIN users u ON u.id=b.owner_id WHERE ('tg:' || b.binding_id)=outbox_deliveries.consumer AND b.owner_id=outbox_deliveries.owner_id AND b.revoked_at=0 AND b.auth_version=u.auth_version)
+	)`); err != nil {
 		return err
 	}
 	return tx.Commit()

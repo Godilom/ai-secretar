@@ -348,6 +348,12 @@ func sessionHashOperationContext(parent context.Context, database *sql.DB, token
 	ctx, cancel := context.WithCancel(parent)
 	valid := func() bool {
 		var id int64
+		if bindingID, isTG := strings.CutPrefix(tokenHash, "tg:"); isTG && bindingID != "" {
+			err := database.QueryRowContext(ctx, `SELECT b.owner_id FROM telegram_bindings b JOIN users u ON u.id = b.owner_id
+				WHERE b.binding_id=? AND b.owner_id=? AND b.revoked_at=0 AND b.auth_version = u.auth_version`,
+				bindingID, ownerID).Scan(&id)
+			return err == nil && id == ownerID
+		}
 		err := database.QueryRowContext(ctx, `SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
 			WHERE s.token_hash=? AND s.expires_at>? AND s.auth_version = u.auth_version`,
 			tokenHash, time.Now().Unix()).Scan(&id)

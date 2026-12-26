@@ -96,6 +96,7 @@ func newAPIHandler(corsOrigins []string, app *App) http.Handler {
 		mux.Handle("POST /api/events/ack", requireSession(app.outboxStore.handleAck))
 		mux.Handle("GET /api/events/deliveries", requireSession(app.outboxStore.handleDeliveries))
 	}
+	newTelegramBridge(mail).registerRoutes(mux)
 
 	// Снаружи внутрь: CORS (в том числе на ответ 429 — чтобы браузер его прочитал) → заголовки → лимит → маршруты
 	limiter := newRateLimiter(getenvInt("API_RATE_PER_MIN", 300))

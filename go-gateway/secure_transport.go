@@ -244,6 +244,12 @@ func newTLSProxyHandler(origin, upstream *url.URL) http.Handler {
 			http.Error(w, "setup disabled", http.StatusForbidden)
 			return
 		}
+		if cleaned == "/api/internal" || strings.HasPrefix(cleaned, "/api/internal/") {
+			drainBody(r)
+			setTransportHeaders(w, true)
+			http.Error(w, "internal endpoint forbidden", http.StatusForbidden)
+			return
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		proxy.ServeHTTP(w, r)
 	})

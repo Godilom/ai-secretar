@@ -1010,3 +1010,70 @@ class BackupStatus {
   final String backupCommand;
   final String restoreCommand;
 }
+
+class TelegramStatus {
+  TelegramStatus({
+    this.configured = false,
+    this.serviceStatus = 'disabled',
+    this.botUsername = '',
+    this.linked = false,
+    this.relinkRequired = false,
+    this.bindingId = '',
+    this.linkedAt,
+    this.lastSeenAt,
+    this.activeTokenExpiresAt,
+  });
+
+  factory TelegramStatus.fromJson(Map<String, dynamic> j) => TelegramStatus(
+    configured: j['configured'] as bool? ?? false,
+    serviceStatus: j['service_status'] as String? ?? 'disabled',
+    botUsername: j['bot_username'] as String? ?? '',
+    linked: j['linked'] as bool? ?? false,
+    relinkRequired: j['relink_required'] as bool? ?? false,
+    bindingId: j['binding_id'] as String? ?? '',
+    linkedAt: DateTime.tryParse(j['linked_at'] as String? ?? '')?.toLocal(),
+    lastSeenAt: DateTime.tryParse(
+      j['last_seen_at'] as String? ?? '',
+    )?.toLocal(),
+    activeTokenExpiresAt: DateTime.tryParse(
+      j['active_token_expires_at'] as String? ?? '',
+    )?.toLocal(),
+  );
+
+  final bool configured;
+  final String serviceStatus;
+  final String botUsername;
+  final bool linked;
+  final bool relinkRequired;
+  final String bindingId;
+  final DateTime? linkedAt;
+  final DateTime? lastSeenAt;
+  final DateTime? activeTokenExpiresAt;
+}
+
+class TelegramLinkToken {
+  TelegramLinkToken({
+    required this.code,
+    this.deepLink = '',
+    this.botUsername = '',
+    this.expiresAt,
+    this.ttlSeconds = 600,
+  });
+
+  factory TelegramLinkToken.fromJson(Map<String, dynamic> j) =>
+      TelegramLinkToken(
+        code: j['code'] as String? ?? '',
+        deepLink: j['deep_link'] as String? ?? '',
+        botUsername: j['bot_username'] as String? ?? '',
+        expiresAt: DateTime.tryParse(
+          j['expires_at'] as String? ?? '',
+        )?.toLocal(),
+        ttlSeconds: (j['ttl_seconds'] as num?)?.toInt() ?? 600,
+      );
+
+  final String code;
+  final String deepLink;
+  final String botUsername;
+  final DateTime? expiresAt;
+  final int ttlSeconds;
+}

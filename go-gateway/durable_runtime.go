@@ -30,7 +30,9 @@ func verifyJobLease(ctx context.Context, queryer interface {
 	var found int
 	err := queryer.QueryRowContext(ctx, `SELECT 1 FROM durable_jobs j
 		WHERE owner_id=? AND id=? AND status='running' AND lease_token=? AND cancel_requested=0 AND lease_until>?
-		AND (session_hash='' OR EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=j.session_hash AND s.user_id=j.owner_id AND s.expires_at>unixepoch() AND s.auth_version=u.auth_version))`,
+		AND (session_hash='' OR
+			EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=j.session_hash AND s.user_id=j.owner_id AND s.expires_at>unixepoch() AND s.auth_version=u.auth_version)
+			OR EXISTS(SELECT 1 FROM telegram_bindings b JOIN users u ON u.id=b.owner_id WHERE ('tg:' || b.binding_id)=j.session_hash AND b.owner_id=j.owner_id AND b.revoked_at=0 AND b.auth_version=u.auth_version))`,
 		j.OwnerID, j.ID, j.LeaseToken, time.Now().UnixMilli()).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return errJobLost
@@ -146,6 +148,10 @@ func (a *App) pruneDurableHistory(ctx context.Context) error {
 	if _, err := archiveDeadJobs(ctx, a.Jobs.db, 0, dlqCutoffMs); err != nil {
 		return err
 	}
+	nowUnix := a.Jobs.now().Unix()
+	_, _ = a.Jobs.db.ExecContext(ctx, `DELETE FROM telegram_service_nonces WHERE expires_at<=?`, nowUnix)
+	_, _ = a.Jobs.db.ExecContext(ctx, `DELETE FROM telegram_link_tokens WHERE (expires_at<? AND redeemed_at=0) OR (redeemed_at>0 AND redeemed_at<?) OR (revoked_at>0 AND revoked_at<?)`, nowUnix-86400, nowUnix-7*86400, nowUnix-7*86400)
+	_, _ = a.Jobs.db.ExecContext(ctx, `DELETE FROM telegram_command_idempotency WHERE created_at<?`, nowUnix-7*86400)
 	_, _ = a.Jobs.db.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
 	return nil
 }
@@ -300,7 +306,25 @@ func (a *App) runAnalysis(ctx context.Context, j durableJob, store mailStore) jo
 			return errJobConflict
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE mail_account_sync_state SET pending_ai=(SELECT count(*) FROM messages m WHERE m.owner_id=? AND m.account_id=? AND m.folder=? AND m.deleted_at IS NULL AND m.status='pending' AND m.analysis_status IN ('pending','failed')) WHERE owner_id=? AND account_id=? AND folder=?`, j.OwnerID, j.AccountID, m.Folder, j.OwnerID, j.AccountID, m.Folder)
-		return err
+		if err != nil {
+			return err
+		}
+		urgLower := strings.ToLower(strings.TrimSpace(decision.Urgency))
+		if a.outboxStore != nil && (urgLower == "высокая" || urgLower == "high") {
+			if err := a.outboxStore.AppendTx(ctx, tx, ScopedEvent{
+				Type:          "message.analyzed",
+				OwnerID:       j.OwnerID,
+				AccountID:     j.AccountID,
+				AggregateType: "message",
+				AggregateID:   strconv.FormatInt(j.MessageID, 10),
+				Revision:      j.Revision + 1,
+				Status:        "pending",
+				Important:     true,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
 	}}
 }
 

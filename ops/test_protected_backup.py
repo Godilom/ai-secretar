@@ -271,3 +271,42 @@ class ProtectedBackupTests(unittest.TestCase):
             finally:
                 proc.terminate()
                 proc.communicate(timeout=10)
+
+    def test_protected_backup_and_restore_includes_telegram_db(self):
+        from protected_backup import backup, restore
+        with tempfile.TemporaryDirectory(prefix="aisec-tg-backup-") as temporary:
+            root = Path(temporary)
+            instance = root / "instance"
+            for label, name, sql in (
+                ("core", "secretary.db", "CREATE TABLE t(v TEXT); INSERT INTO t VALUES('core-ok');"),
+                ("calendar", "calendar.db", "CREATE TABLE t(v TEXT); INSERT INTO t VALUES('cal-ok');"),
+                ("telegram", "telegram.db", "CREATE TABLE adapter_bindings(binding_id TEXT PRIMARY KEY, active INT); INSERT INTO adapter_bindings VALUES('bind-restore-1', 1);"),
+            ):
+                d = instance / label
+                d.mkdir(parents=True)
+                with closing(sqlite3.connect(d / name)) as db:
+                    db.executescript(sql)
+                    db.commit()
+            tg_key = secrets.token_hex(32)
+            config = root / "instance.env"
+            config.write_text(
+                f"MAIL_CREDENTIALS_KEY={secrets.token_hex(32)}\nTELEGRAM_SERVICE_KEY={tg_key}\n",
+                encoding="utf8",
+            )
+            # Backup key must NOT reuse TELEGRAM_SERVICE_KEY!
+            reused = root / "reused-tg.key"
+            reused.write_text(tg_key, encoding="ascii")
+            with self.assertRaises(ValueError):
+                backup(instance, config, reused, root / "bad.aisec-backup")
+
+            key = root / "backup.key"
+            key.write_text(secrets.token_hex(32), encoding="ascii")
+            archive = root / "with-tg.aisec-backup"
+            backup(instance, config, key, archive)
+            self.assertNotIn(b"bind-restore-1", archive.read_bytes())
+
+            restored = root / "restored"
+            restore(archive, key, restored)
+            self.assertTrue((restored / "telegram/telegram.db").is_file())
+            with closing(sqlite3.connect(restored / "telegram/telegram.db")) as db:
+                self.assertEqual(db.execute("SELECT binding_id FROM adapter_bindings WHERE active=1").fetchall(), [("bind-restore-1",)])

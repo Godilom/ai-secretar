@@ -359,6 +359,14 @@ py -3.13 ops/compose_smoke.py --with-ollama # Compose + Ollama smoke на вре
 - **Подтверждено на финальном дереве:** **215 автотестов** (125 `go-gateway`, 18 `calendar-mcp`, 31 `agent` в Linux-контейнере, 5 `ops`, 36 Flutter), `go vet` / `flutter analyze` (0 issues), Linux Go `-race` (0 гонок), 0 уязвимостей (`govulncheck`/`pip-audit`), все 15 стадий `verify-durable --full` (включая `forced Core crash + recovery`, Native/Edge HTTPS, Compose TLS и запуск восстановленного зашифрованного бэкапа Core v11).
 - **Следующий этап (`v0.6.0`):** изолированный Telegram-микросервис (без доступа к SQLite/почтовым секретам, собственное хранилище `bindings`/`inbox`/`deliveries`, явный прокси, запрет групп/чужих чатов, `-race`), а также эксплуатационная приёмка (`AC04`, `AC08`, `AC13`, `AC15–AC18`).
 
+## Продолжение v0.6.0
+
+Ветка `feature/v0.6.0-telegram-microservice` создана от принятого коммита `review/v0.5.3` (`00039b9fedbb8037dea811d643e84d029bf3b8a6`). Core SQLite мигрирован до транзакционной схемы **`v12`** (Calendar MCP `v2` без изменений), добавлен изолированный Go-микросервис `telegram-adapter` с собственной SQLite **`v1`**. См. [RELEASE_V0.6.0.md](RELEASE_V0.6.0.md), [TELEGRAM_ARCHITECTURE.md](TELEGRAM_ARCHITECTURE.md), [TELEGRAM_SETUP.md](TELEGRAM_SETUP.md), [TELEGRAM_PROXY.md](TELEGRAM_PROXY.md).
+
+- **Реализовано:** межсервисный контракт `AISec-Telegram-V1` (HMAC + persistent nonce + scopes + запрет `owner_id`), безопасная одноразовая привязка из Flutter с отзывом при смене пароля/`logout-all`, двуязычный бот (`/start`, `/help`, `/inbox`, `/urgent`, `/drafts`, `/calendar`, `/today`, `/status`, `/settings`, `/unlink`), подписанное подтверждение отправки через Core `preview_token`, fail-closed HTTP/HTTPS/SOCKS5 прокси (0 прямых обходов), единый Core Outbox с `message.analyzed` для срочности после ИИ-анализа, Docker Compose (`--profile telegram`, `telegram_internal`, `telegram_data`), диагностика выходов процессов в `ops/manage.py` и зашифрованное резервирование `telegram/telegram.db`.
+- **Подтверждено:** 240 автотестов (`140` Core, `19` Calendar, `2` Telegram Adapter, `31` Agent, `7` ops backup/restore, `41` Flutter), `go vet` / `flutter analyze` (0 issues), Flutter Web build, Linux Go `-race` (`telegram-adapter` + Core v0.6.0 — 0 гонок), `govulncheck` (0 уязвимостей), миграции `v12`/`v2`, Docker Compose Telegram границы (`COMPOSE_TELEGRAM_BOUNDARIES_OK`) и `compose.tls.yaml` + `--profile telegram`.
+- **Остаётся для `v0.7.0`:** живой прогон с реальным Telegram-ботом и реальными тестовыми ящиками IMAP/SMTP (`AC04`, `AC15`), `AC08` (eval), `AC13` (физический Android), `AC16`–`AC18`.
+
 
 ## Приёмка v0.5.3
 

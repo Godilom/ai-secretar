@@ -31,8 +31,11 @@ services:
       MAIL_SYNC_ENABLED: ${MAIL_SYNC_ENABLED:-0}
       MAIL_SEND_ENABLED: ${MAIL_SEND_ENABLED:-0}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-granite4.2:3b}
+      TELEGRAM_SERVICE_KEY: ${TELEGRAM_SERVICE_KEY:-}
+      TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
+      TELEGRAM_ADAPTER_URL: ${TELEGRAM_ADAPTER_URL:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
-      NO_PROXY: ${NO_PROXY:-agent,calendar,core,host.docker.internal,localhost,127.0.0.1}
+      NO_PROXY: ${NO_PROXY:-agent,calendar,core,telegram,host.docker.internal,localhost,127.0.0.1}
     volumes:
       - core_data:/data
       - type: bind
@@ -41,7 +44,7 @@ services:
         read_only: true
         bind: {create_host_path: false}
     ports: ["127.0.0.1:${WEB_PORT:-8080}:8080"]
-    networks: [private, calendar_internal, egress]
+    networks: [private, calendar_internal, telegram_internal, egress]
     healthcheck:
       test: [CMD, /probe, http://127.0.0.1:8080/readyz]
       interval: 5s
@@ -81,6 +84,34 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
+  telegram:
+    <<: *runtime
+    profiles: [telegram]
+    build:
+      context: .
+      dockerfile: Dockerfile.go
+      args: {MODULE: telegram-adapter}
+    environment:
+      <<: *env
+      TELEGRAM_ADAPTER_ADDR: 0.0.0.0:8096
+      TELEGRAM_DB: /data/telegram.db
+      CORE_URL: http://core:8080
+      TELEGRAM_SERVICE_KEY: ${TELEGRAM_SERVICE_KEY:?configure TELEGRAM_SERVICE_KEY}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?configure TELEGRAM_BOT_TOKEN}
+      TELEGRAM_API_BASE_URL: ${TELEGRAM_API_BASE_URL:-https://api.telegram.org}
+      TELEGRAM_PROXY_MODE: ${TELEGRAM_PROXY_MODE:-direct}
+      TELEGRAM_PROXY_URL: ${TELEGRAM_PROXY_URL:-}
+      PUBLIC_HTTPS_ORIGIN: ${PUBLIC_HTTPS_ORIGIN:-}
+    volumes: [telegram_data:/data]
+    networks: [telegram_internal, egress]
+    depends_on:
+      core:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, /probe, http://127.0.0.1:8096/readyz]
+      interval: 5s
+      timeout: 3s
+      retries: 12
   snapshot:
     image: python:3.13.0-slim-bookworm
     profiles: [tools]
@@ -88,6 +119,7 @@ services:
     volumes:
       - core_data:/source/core
       - calendar_data:/source/calendar
+      - telegram_data:/source/telegram
       - ./ops/snapshot.py:/tool/snapshot.py:ro
       - ./ops/file_security.py:/tool/file_security.py:ro
       - ${SNAPSHOT_DIR:-./backups}:/snapshots
@@ -97,7 +129,10 @@ networks:
     internal: true
   calendar_internal:
     internal: true
+  telegram_internal:
+    internal: true
   egress: {}
 volumes:
   core_data: {}
   calendar_data: {}
+  telegram_data: {}

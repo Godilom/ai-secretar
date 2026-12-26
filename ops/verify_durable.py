@@ -121,7 +121,7 @@ def verify_core_crash():
                     assert code == 200 and export["owner"] == name and not export["accounts"]
                     assert export["secrets_included"] is False and token not in json.dumps(export)
                     code, counts = request(base, "/api/backup/status", other)
-                    assert code == 200 and counts["schema_version"] == 11
+                    assert code == 200 and counts["schema_version"] == 12
                     assert counts["messages_count"] == counts["accounts_active"] == 0
                     assert request(base, f"/api/sessions/{primary[0]['id']}", other, method="DELETE")[0] == 404
                     assert request(base, "/api/accounts/1/purge", other, {"confirm": True})[0] == 404
@@ -181,7 +181,7 @@ def verify_core_crash():
 
 def verify_race():
     if os.name != "nt":
-        for module in ("go-gateway", "calendar-mcp"):
+        for module in ("go-gateway", "calendar-mcp", "telegram-adapter"):
             run(["go", "test", "-race", "-timeout=30m", "-count=1", "./..."], ROOT / module)
         return
     # Prefer the already cached Linux toolchain and module archives.
@@ -191,7 +191,7 @@ def verify_race():
     common = ["docker", "run", "--rm", "--mount", f"type=bind,source={ROOT},target=/repo,readonly",
               "--mount", "type=volume,source=aisec-go-race-cache,target=/root/.cache/go-build"]
     image = "golang:1.27.4-bookworm"
-    command = "for component in go-gateway calendar-mcp; do cd /repo/$component; go test -race -timeout=30m -count=1 ./...; done"
+    command = "for component in go-gateway calendar-mcp telegram-adapter; do cd /repo/$component; go test -race -timeout=30m -count=1 ./...; done"
     if tc.is_dir() and (cache / "cache/download").is_dir():
         common += ["--mount", f"type=bind,source={cache / 'cache/download'},target=/proxy,readonly",
                    "--mount", f"type=bind,source={tc},target=/toolchain,readonly", "-e", "GOPROXY=file:///proxy",
@@ -203,7 +203,7 @@ def verify_race():
 def verify_vulnerabilities():
     suffix = ".exe" if os.name == "nt" else ""
     scanner = shutil.which("govulncheck") or ROOT / ".local/scanbin" / ("govulncheck" + suffix)
-    for module in ("go-gateway", "calendar-mcp"):
+    for module in ("go-gateway", "calendar-mcp", "telegram-adapter"):
         run([str(scanner), "./..."], ROOT / module)
     audit = shutil.which("pip-audit")
     if audit:
@@ -228,7 +228,7 @@ def verify(full=False):
 
     check("doctor", lambda: run([sys.executable, str(ROOT / "ops/manage.py"), "doctor"]))
     check("automated suites", lambda: run([sys.executable, str(ROOT / "ops/manage.py"), "test"]))
-    for module in ("go-gateway", "calendar-mcp"):
+    for module in ("go-gateway", "calendar-mcp", "telegram-adapter"):
         check(f"{module} go vet", lambda module=module: run(["go", "vet", "./..."], ROOT / module))
     check("migration + backup restore", verify_migrations_and_backup_restore)
     check("forced Core crash + recovery", verify_core_crash)
