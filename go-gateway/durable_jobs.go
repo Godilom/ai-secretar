@@ -159,6 +159,16 @@ func (q *jobQueue) enqueueTx(ctx context.Context, tx *sql.Tx, j durableJob) (dur
 	if !errors.Is(err, sql.ErrNoRows) {
 		return durableJob{}, err
 	}
+	if j.Kind == "calendar_create" || j.Kind == "calendar_update" || j.Kind == "calendar_delete" {
+		var conflict bool
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM calendar_operations WHERE owner_id=? AND (operation_key=? OR status='unknown')) OR EXISTS(
+			SELECT 1 FROM durable_jobs WHERE owner_id=? AND kind IN ('calendar_create','calendar_update','calendar_delete') AND dedupe_key=? AND kind<>?)`, j.OwnerID, j.Key, j.OwnerID, j.Key, j.Kind).Scan(&conflict); err != nil {
+			return durableJob{}, err
+		}
+		if conflict {
+			return durableJob{}, errJobConflict
+		}
+	}
 	if j.Kind == "sync" {
 		existing, err = scanJob(tx.QueryRowContext(ctx, "SELECT "+jobColumns+" FROM durable_jobs WHERE owner_id=? AND account_id=? AND kind='sync' AND status IN ('pending','running','retrying')", j.OwnerID, j.AccountID))
 		if err == nil {

@@ -277,6 +277,10 @@ func (a *App) runAnalysis(ctx context.Context, j durableJob, store mailStore) jo
 	if err != nil {
 		return jobOutcome{code: "ai_unavailable", retry: true}
 	}
+	if m.Suspicious {
+		decision.Suspicious = true
+		decision.SuspicionReason = m.SuspicionReason
+	}
 	if decision.Suspicious {
 		decision.RequiresConfirmation = false
 		decision.SuggestedAction = suspiciousSafeSuggestion
@@ -370,8 +374,7 @@ func (a *App) runSend(ctx context.Context, j durableJob, store mailStore) jobOut
 	}
 	sentMsgID := m.SentMessageID
 	if sentMsgID == "" {
-		sentMsgID = generateOutgoingMessageID(account.Sender, j.OwnerID, m.ID, m.Revision)
-		_, _ = a.Jobs.db.ExecContext(ctx, `UPDATE messages SET sent_message_id=? WHERE owner_id=? AND id=? AND status='sending'`, sentMsgID, j.OwnerID, m.ID)
+		return jobOutcome{code: "missing_message_id"}
 	}
 	p := mailPreview{MessageID: m.ID, AccountID: account.ID, Revision: m.Revision, From: account.Sender, To: to.Address, Subject: subject, Draft: m.Draft, MessageIDHeader: sentMsgID}
 	// Once the transport is invoked, even a timeout or cancellation is uncertain.
@@ -522,7 +525,11 @@ func (q *jobQueue) claimMessage(ctx context.Context, m scopedMessage, owner int6
 	if !allowed {
 		return scopedMessage{}, ErrWrongStatus{m.Status}
 	}
-	updated, err := scanScopedMessage(tx.QueryRowContext(ctx, `UPDATE messages SET status=?,revision=revision+1 WHERE owner_id=? AND id=? AND revision=? AND status=? AND deleted_at IS NULL RETURNING `+scopedMessageColumns, target, owner, m.ID, m.Revision, m.Status))
+	var outgoingID string
+	if kind == "send" {
+		outgoingID = generateOutgoingMessageID()
+	}
+	updated, err := scanScopedMessage(tx.QueryRowContext(ctx, `UPDATE messages SET status=?,sent_message_id=CASE WHEN ?<>'' THEN ? ELSE sent_message_id END,revision=revision+1 WHERE owner_id=? AND id=? AND revision=? AND status=? AND deleted_at IS NULL RETURNING `+scopedMessageColumns, target, outgoingID, outgoingID, owner, m.ID, m.Revision, m.Status))
 	if errors.Is(err, sql.ErrNoRows) {
 		return updated, errStalePreview
 	}

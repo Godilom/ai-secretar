@@ -2,6 +2,7 @@
 import argparse
 from contextlib import ExitStack, closing
 import json
+import hashlib
 from pathlib import Path
 import secrets
 import socket
@@ -51,6 +52,12 @@ INSERT INTO messages(id,owner_id,account_id,folder,uidvalidity,uid,from_addr,sub
 def seed(path):
     with closing(sqlite3.connect(path)) as db:
         db.executescript(FIXTURE_SQL)
+        payload = b"synthetic attachment"
+        db.execute("UPDATE messages SET attachment_count=1 WHERE id=?", (UID,))
+        db.execute("""INSERT INTO message_attachments(owner_id,message_id,filename,content_type,size_bytes,sha256,content)
+                    SELECT owner_id,id,'fixture.txt','text/plain',?,?,? FROM messages WHERE id=?""",
+                   (len(payload),hashlib.sha256(payload).hexdigest(),payload,UID))
+        db.commit()
 
 
 def available_ports(explicit):
@@ -88,7 +95,7 @@ def browser(base, password, evidence):
                 with page.expect_response(lambda res: res.url.endswith("/api/login")) as login:
                     page.keyboard.press("Enter")
             assert login.value.status == 200 and listing.value.status == 200
-            assert any(email["uid"] == UID for email in listing.value.json())
+            assert any(email["uid"] == UID for email in listing.value.json()['items'])
             page.wait_for_timeout(600)
             if evidence:
                 page.screenshot(path=evidence / "mailbox.png")
@@ -105,6 +112,13 @@ def browser(base, password, evidence):
                 page.screenshot(path=evidence / "preview.png")
             cancel.click()
             cancel.wait_for(state="hidden")
+            download_button = page.get_by_role("button", name="Скачать вложение", exact=True)
+            download_button.click(timeout=10000)
+            with page.expect_download(timeout=10000) as transfer:
+                page.get_by_role("button", name="Скачать", exact=True).click()
+            assert transfer.value.suggested_filename == "fixture.txt"
+            assert transfer.value.path().read_bytes() == b"synthetic attachment"
+            print("Browser: explicit attachment download and byte equality verified")
             marker = "fixture-encrypted-local-edit"
             editor = page.get_by_role("textbox").last
             editor.click()

@@ -234,7 +234,7 @@ func changeMessageStatus(to string, from ...string) messageAction {
 }
 
 func deleteMessage(w http.ResponseWriter, r *http.Request, store mailStore, message scopedMessage) {
-	if message.CalendarStatus == "adding" {
+	if message.CalendarStatus == "adding" || message.CalendarStatus == "unknown" {
 		writeActionError(w, errAccountConflict)
 		return
 	}
@@ -521,7 +521,8 @@ func (api *mailAPI) send(w http.ResponseWriter, r *http.Request, store mailStore
 		writeJSON(w, 202, claimed)
 		return
 	}
-	claimed, err := store.update(r.Context(), m.ID, m.Revision, "status='sending'", nil, "draft_ready")
+	preview.MessageIDHeader = generateOutgoingMessageID()
+	claimed, err := store.update(r.Context(), m.ID, m.Revision, "status='sending',sent_message_id=?", []any{preview.MessageIDHeader}, "draft_ready")
 	if err != nil {
 		writeActionError(w, err)
 		return

@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../api.dart';
+import '../attachment_save.dart'
+    if (dart.library.js_interop) '../attachment_save_web.dart';
 import '../draft_store.dart';
 import '../l10n.dart';
 import '../live.dart';
@@ -454,15 +456,24 @@ class _EmailScreenState extends State<EmailScreen> {
       if (res.resolved) {
         _toast(
           action == 'confirm_absent'
-              ? _s.t('Неопределённый статус календаря сброшен', 'Calendar status reset')
-              : _s.t('Событие календаря подтверждено', 'Calendar event confirmed'),
+              ? _s.t(
+                  'Неопределённый статус календаря сброшен',
+                  'Calendar status reset',
+                )
+              : _s.t(
+                  'Событие календаря подтверждено',
+                  'Calendar event confirmed',
+                ),
         );
       } else {
         setState(() {
           _calReconcileNote = res.nextHint.isNotEmpty
               ? res.nextHint
               : (res.found
-                    ? _s.t('Событие найдено в календаре', 'Event found in calendar')
+                    ? _s.t(
+                        'Событие найдено в календаре',
+                        'Event found in calendar',
+                      )
                     : _s.t(
                         'Событие не найдено в Calendar MCP',
                         'Event not found in Calendar MCP',
@@ -558,7 +569,8 @@ class _EmailScreenState extends State<EmailScreen> {
                   const SizedBox(height: 12),
                   _attachmentsCard(e.attachments),
                 ],
-                if (e.authResults != null && e.authResults!.source != 'none') ...[
+                if (e.authResults != null &&
+                    e.authResults!.source != 'none') ...[
                   const SizedBox(height: 12),
                   _authResultsCard(e.authResults!),
                 ],
@@ -707,9 +719,8 @@ class _EmailScreenState extends State<EmailScreen> {
             const SizedBox(height: 8),
             Text(
               _sentCheckNote!,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                fontWeight: FontWeight.w600,
-              ),
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(fontWeight: FontWeight.w600),
             ),
           ],
           const SizedBox(height: 12),
@@ -764,9 +775,8 @@ class _EmailScreenState extends State<EmailScreen> {
             const SizedBox(height: 8),
             Text(
               _calReconcileNote!,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                fontWeight: FontWeight.w600,
-              ),
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(fontWeight: FontWeight.w600),
             ),
           ],
           const SizedBox(height: 12),
@@ -802,6 +812,46 @@ class _EmailScreenState extends State<EmailScreen> {
     if (bytes < 1024) return '$bytes B';
     if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
     return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  Future<void> _download(EmailAttachment att) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(_s.t('Скачать вложение?', 'Download attachment?')),
+        content: Text(
+          '${att.filename}\n${_s.t("Содержимое не проверено антивирусом. Открывайте только знакомые файлы.", "Content has not been scanned. Open only files you recognize.")}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(_s.cancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(_s.t('Скачать', 'Download')),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    setState(() => _working = true);
+    try {
+      final bytes = await widget.api.downloadAttachment(widget.uid, att);
+      if (!mounted) return;
+      final location = await saveAttachment(att.filename, bytes);
+      if (mounted) {
+        _toast(location ?? _s.t('Скачивание начато', 'Download started'));
+      }
+    } catch (_) {
+      if (mounted) {
+        _toast(
+          _s.t('Не удалось сохранить вложение', 'Could not save attachment'),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
   }
 
   Widget _attachmentsCard(List<EmailAttachment> items) {
@@ -851,10 +901,10 @@ class _EmailScreenState extends State<EmailScreen> {
                       fg: statusColors(context, 'error').$2,
                     )
                   else if (att.downloadable)
-                    Pill(
-                      label: _s.t('Проверено', 'Safe'),
-                      bg: statusColors(context, 'ok').$1,
-                      fg: statusColors(context, 'ok').$2,
+                    IconButton(
+                      tooltip: _s.t('Скачать вложение', 'Download attachment'),
+                      icon: const Icon(Icons.download_outlined),
+                      onPressed: _working ? null : () => _download(att),
                     ),
                 ],
               ),
@@ -872,7 +922,7 @@ class _EmailScreenState extends State<EmailScreen> {
       if (auth.dmarc.isNotEmpty) 'DMARC: ${auth.dmarc}',
     ];
     return SectionCard(
-      icon: auth.trusted ? Icons.verified_user_outlined : Icons.info_outline,
+      icon: Icons.info_outline,
       title: _s.t(
         'Проверка отправителя (заголовки)',
         'Sender authentication headers',
@@ -881,18 +931,12 @@ class _EmailScreenState extends State<EmailScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            auth.trusted
-                ? _s.t(
-                    'Источник: доверенный заголовок ${auth.authServId} (без локальной криптопроверки Core).',
-                    'Source: trusted relay header ${auth.authServId} (not cryptographically re-verified by Core).',
-                  )
-                : _s.t(
-                    'Заголовок Authentication-Results не от доверенного узла — результат не подтверждён.',
-                    'Authentication-Results header is not from a trusted host — unverified.',
-                  ),
-            style: Theme.of(
-              context,
-            ).textTheme.bodySmall?.copyWith(color: s.onSurfaceVariant),
+            _s.t(
+              'Заголовок ${auth.authServId} не подтверждён. Имя сервера можно подделать.',
+              'Header ${auth.authServId} is unverified. The server name can be forged.',
+            ),
+            style: Theme.of(context).textTheme.bodySmall
+                ?.copyWith(color: s.onSurfaceVariant),
           ),
           if (parts.isNotEmpty) ...[
             const SizedBox(height: 6),

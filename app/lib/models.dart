@@ -51,7 +51,8 @@ class MailAuthResults {
     spf: j['spf'] as String? ?? '',
     dkim: j['dkim'] as String? ?? '',
     dmarc: j['dmarc'] as String? ?? '',
-    cryptographicallyVerified: j['cryptographically_verified'] as bool? ?? false,
+    cryptographicallyVerified:
+        j['cryptographically_verified'] as bool? ?? false,
     warning: j['warning'] as String? ?? '',
   );
 
@@ -249,7 +250,7 @@ class Email {
   });
 
   factory Email.fromJson(Map<String, dynamic> j) => Email(
-    uid: (j['uid'] ?? j['id']) as int,
+    uid: (j['id'] ?? j['uid']) as int,
     accountId: (j['account_id'] as num?)?.toInt() ?? 0,
     revision: (j['revision'] as num?)?.toInt() ?? 1,
     analysisStatus: j['analysis_status'] as String? ?? 'done',
@@ -322,14 +323,22 @@ class Email {
 
   bool get isUrgent {
     final u = urgency.toLowerCase().trim();
-    return u == 'высокая' || u == 'high';
+    return u.startsWith('высок') ||
+        u.startsWith('срочн') ||
+        u == 'high' ||
+        u == 'urgent';
   }
 
   bool get hasDraft =>
-      draft.trim().isNotEmpty || status == 'draft_ready' || status == 'drafting';
+      draft.trim().isNotEmpty ||
+      status == 'draft_ready' ||
+      status == 'drafting';
 
   bool get canAddToCalendar =>
-      meetingStart.isNotEmpty && calendarEventId.isEmpty;
+      meetingStart.isNotEmpty &&
+      calendarEventId.isEmpty &&
+      calendarStatus != 'unknown' &&
+      calendarStatus != 'adding';
 }
 
 /// Подписанный сервером предпросмотр отправки из GET /api/emails/{id}/preview
@@ -636,7 +645,7 @@ class MailAccount {
     this.hasSmtpPassword = false,
     this.folder = 'INBOX',
     this.syncMode = 'all',
-    this.initialBackfillDays = 14,
+    this.initialBackfillDays = 30,
     this.sentFolder = '',
     this.trustedAuthHosts = '',
     this.syncIntervalSeconds = 120,
@@ -663,7 +672,7 @@ class MailAccount {
     hasSmtpPassword: j['has_smtp_password'] as bool? ?? false,
     folder: j['folder'] as String? ?? 'INBOX',
     syncMode: j['sync_mode'] as String? ?? 'all',
-    initialBackfillDays: (j['initial_backfill_days'] as num?)?.toInt() ?? 14,
+    initialBackfillDays: (j['initial_backfill_days'] as num?)?.toInt() ?? 30,
     sentFolder: j['sent_folder'] as String? ?? '',
     trustedAuthHosts: j['trusted_auth_hosts'] as String? ?? '',
     syncIntervalSeconds: (j['sync_interval_seconds'] as num?)?.toInt() ?? 120,
@@ -890,7 +899,8 @@ class JobsSnapshot {
   final int lastStartedAtMs;
 
   int count(String status) => counts[status] ?? 0;
-  int get activeTotal => count('running') + count('pending') + count('retrying');
+  int get activeTotal =>
+      count('running') + count('pending') + count('retrying');
 }
 
 class OutboxDelivery {

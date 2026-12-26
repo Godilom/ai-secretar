@@ -39,7 +39,7 @@ var blockedAttachmentExts = map[string]bool{
 	".ps1": true, ".vbs": true, ".vbe": true, ".js": true, ".jse": true,
 	".scr": true, ".pif": true, ".sh": true, ".bash": true, ".dll": true,
 	".hta": true, ".jar": true, ".cpl": true, ".reg": true, ".lnk": true,
-	".wsf": true, ".wsh": true, ".apk": true, ".dmg": true, ".app": true,
+	".html": true, ".htm": true, ".svg": true, ".url": true, ".desktop": true, ".py": true, ".pl": true, ".php": true, ".iso": true, ".scf": true, ".chm": true, ".xhtml": true, ".wsf": true, ".wsh": true, ".apk": true, ".dmg": true, ".app": true,
 }
 
 var blockedAttachmentMIMEs = map[string]bool{
@@ -79,11 +79,11 @@ type extractedAttachment struct {
 }
 
 // mailAuthResults summarizes SPF/DKIM/DMARC tokens extracted from Authentication-Results
-// headers ONLY when emitted by an explicitly trusted authserv-id / relay host.
+// headers with configured names. A matching name never proves provenance.
 // CryptographicallyVerified is always false because Core does not perform local DNS/DKIM crypto verification.
 type mailAuthResults struct {
 	Trusted                   bool   `json:"trusted"`
-	Source                    string `json:"source"` // "trusted_header", "unverified_header", "none"
+	Source                    string `json:"source"` // "unverified_header", "none"
 	AuthServID                string `json:"authserv_id,omitempty"`
 	SPF                       string `json:"spf,omitempty"`
 	DKIM                      string `json:"dkim,omitempty"`
@@ -104,6 +104,8 @@ type SentFolderChecker interface {
 	CheckSentMessage(ctx context.Context, account mailAccount, password, sentMessageID, to, subject string, since time.Time) (SentCheckOutcome, error)
 }
 
+var reservedName = regexp.MustCompile(`^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$`)
+
 func sanitizeAttachmentFilename(raw string, index int) string {
 	decoded := decodeHeader(strings.TrimSpace(raw))
 	// Strip any path components from both Unix and Windows paths.
@@ -111,13 +113,17 @@ func sanitizeAttachmentFilename(raw string, index int) string {
 	decoded = path.Base(decoded)
 	var b strings.Builder
 	for _, r := range decoded {
-		if r == 0 || unicode.IsControl(r) || r == '/' || r == '\\' || r == '"' || r == '\'' {
+		if r == 0 || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || strings.ContainsRune(`:*?<>|`, r) || r == '/' || r == '\\' || r == '"' || r == '\'' {
 			continue
 		}
 		b.WriteRune(r)
 	}
 	name := strings.TrimSpace(b.String())
-	name = strings.Trim(name, ".")
+	name = strings.Trim(name, ". ")
+	stem, _, _ := strings.Cut(strings.ToUpper(name), ".")
+	if reservedName.MatchString(strings.TrimSpace(stem)) {
+		name = "_" + name
+	}
 	if name == "" {
 		name = fmt.Sprintf("attachment-%d", index)
 	}
@@ -130,11 +136,25 @@ func sanitizeAttachmentFilename(raw string, index int) string {
 			name = string(runes[:120])
 		}
 	}
+	for len(name) > 220 {
+		ext := path.Ext(name)
+		if len(ext) > 20 {
+			ext = ""
+		}
+		head := strings.TrimSuffix(name, ext)
+		_, size := utf8.DecodeLastRuneInString(head)
+		name = head[:len(head)-size] + ext
+	}
 	return name
 }
 
 func attachmentBlockedReason(filename, contentType string) string {
 	ext := strings.ToLower(path.Ext(filename))
+	for _, suffix := range strings.Split(strings.ToLower(filename), ".")[1:] {
+		if blockedAttachmentExts["."+strings.TrimSpace(suffix)] {
+			return "blocked_file_type"
+		}
+	}
 	if blockedAttachmentExts[ext] {
 		return "blocked_file_type"
 	}
@@ -148,13 +168,42 @@ func attachmentBlockedReason(filename, contentType string) string {
 	return ""
 }
 
+func inspectAttachment(name, ct string, data []byte) string {
+	if reason := attachmentBlockedReason(name, ct); reason != "" {
+		return reason
+	}
+	if len(data) == 0 {
+		return "empty_attachment"
+	}
+	if len(data) > maxAttachmentBytes {
+		return "size_limit_exceeded"
+	}
+	if bytes.HasPrefix(data, []byte("MZ")) || bytes.HasPrefix(data, []byte("\x7fELF")) || bytes.HasPrefix(data, []byte("#!")) {
+		return "blocked_content"
+	}
+	detected := strings.Split(http.DetectContentType(data), ";")[0]
+	if detected == "text/html" || detected == "application/x-msdownload" || detected == "application/x-executable" {
+		return "blocked_content"
+	}
+	if ct == "application/pdf" || strings.EqualFold(path.Ext(name), ".pdf") {
+		if detected != "application/pdf" || ct != "application/pdf" {
+			return "mime_mismatch"
+		}
+	}
+	if strings.HasPrefix(ct, "image/") && detected != ct {
+		return "mime_mismatch"
+	}
+	return ""
+}
+
 // extractAttachmentsAndText safely parses bounded MIME parts, extracting readable plain text
 // and sanitized attachment metadata/payloads within strict count, per-file, and total byte limits.
 func extractAttachmentsAndText(raw []byte) (string, []extractedAttachment) {
 	if len(raw) == 0 {
 		return "", nil
 	}
-	if len(raw) > maxMIMEMessageBytes {
+	truncated := len(raw) > maxMIMEMessageBytes
+	if truncated {
 		raw = raw[:maxMIMEMessageBytes]
 	}
 	msg, err := mail.ReadMessage(bytes.NewReader(raw))
@@ -164,10 +213,14 @@ func extractAttachmentsAndText(raw []byte) (string, []extractedAttachment) {
 	var plainBuf, htmlBuf strings.Builder
 	var atts []extractedAttachment
 	var totalStored int64
+	parts := 0
+	incomplete := truncated
 
 	var walk func(ctHeader, cdHeader, cteHeader string, body io.Reader, depth int)
 	walk = func(ctHeader, cdHeader, cteHeader string, body io.Reader, depth int) {
-		if depth > maxMIMEDepth {
+		parts++
+		if depth > maxMIMEDepth || parts > 128 {
+			incomplete = true
 			return
 		}
 		mediaType, params, err := mime.ParseMediaType(ctHeader)
@@ -179,12 +232,16 @@ func extractAttachmentsAndText(raw []byte) (string, []extractedAttachment) {
 		if strings.HasPrefix(mediaType, "multipart/") {
 			boundary := params["boundary"]
 			if boundary == "" {
+				incomplete = true
 				return
 			}
 			mr := multipart.NewReader(io.LimitReader(body, maxMIMEMessageBytes), boundary)
 			for i := 0; i < 64; i++ {
 				part, perr := mr.NextPart()
 				if perr != nil {
+					if perr != io.EOF {
+						incomplete = true
+					}
 					break
 				}
 				walk(
@@ -195,6 +252,9 @@ func extractAttachmentsAndText(raw []byte) (string, []extractedAttachment) {
 					depth+1,
 				)
 				_ = part.Close()
+				if i == 63 {
+					incomplete = true
+				}
 			}
 			return
 		}
@@ -210,7 +270,11 @@ func extractAttachmentsAndText(raw []byte) (string, []extractedAttachment) {
 
 		reader := decodeTransferEncoding(body, cteHeader)
 		if !isAttachment && (mediaType == "text/plain" || mediaType == "text/html") {
-			data, _ := io.ReadAll(io.LimitReader(reader, 256<<10))
+			data, readErr := io.ReadAll(io.LimitReader(reader, 256<<10))
+			if readErr != nil {
+				incomplete = true
+				return
+			}
 			if mediaType == "text/plain" {
 				if plainBuf.Len() > 0 {
 					plainBuf.WriteByte('\n')
@@ -230,9 +294,17 @@ func extractAttachmentsAndText(raw []byte) (string, []extractedAttachment) {
 		}
 		safeName := sanitizeAttachmentFilename(filename, len(atts)+1)
 		// Read up to maxAttachmentBytes+1 so we accurately detect oversize without OOM.
-		limited, _ := io.ReadAll(io.LimitReader(reader, maxAttachmentBytes+1))
+		limited, readErr := io.ReadAll(io.LimitReader(reader, maxAttachmentBytes+1))
 		size := int64(len(limited))
-		blocked := attachmentBlockedReason(safeName, mediaType)
+		blocked := inspectAttachment(safeName, mediaType, limited)
+		if readErr != nil {
+			blocked = "invalid_encoding"
+		}
+		switch strings.ToLower(strings.TrimSpace(cteHeader)) {
+		case "", "base64", "quoted-printable", "7bit", "8bit", "binary":
+		default:
+			blocked = "invalid_encoding"
+		}
 		if blocked == "" && size > maxAttachmentBytes {
 			blocked = "size_limit_exceeded"
 		}
@@ -263,13 +335,20 @@ func extractAttachmentsAndText(raw []byte) (string, []extractedAttachment) {
 		0,
 	)
 
+	if incomplete {
+		for i := range atts {
+			if atts[i].BlockedReason == "" {
+				atts[i].BlockedReason = "incomplete_mime"
+			}
+			atts[i].Content = nil
+			atts[i].SHA256 = ""
+		}
+	}
 	text := strings.TrimSpace(plainBuf.String())
 	if text == "" {
 		text = strings.TrimSpace(htmlBuf.String())
 	}
-	if text == "" {
-		text = extractPlainText(raw)
-	}
+
 	return text, atts
 }
 
@@ -340,6 +419,9 @@ func parseTrustedAuthResults(headers []string, accountTrustedHosts string) mailA
 			CryptographicallyVerified: false,
 		}
 	}
+	if len(headers) > 1 {
+		return mailAuthResults{Source: "unverified_header", Warning: "Несколько заголовков Authentication-Results. Происхождение не подтверждено."}
+	}
 	trustedHosts := parseTrustedHostsList(accountTrustedHosts)
 	if len(trustedHosts) > 0 {
 		for _, raw := range headers {
@@ -359,8 +441,8 @@ func parseTrustedAuthResults(headers []string, accountTrustedHosts string) mailA
 				continue
 			}
 			res := mailAuthResults{
-				Trusted:                   true,
-				Source:                    "trusted_header",
+				Trusted:                   false,
+				Source:                    "unverified_header",
 				AuthServID:                strings.ToLower(authServ),
 				CryptographicallyVerified: false,
 			}
@@ -387,7 +469,7 @@ func parseTrustedAuthResults(headers []string, accountTrustedHosts string) mailA
 				}
 			}
 			if res.DMARC == "fail" || (res.SPF == "fail" && res.DKIM == "fail") {
-				res.Warning = "доверенный почтовый сервер сообщил о провале проверки подлинности отправителя (SPF/DKIM/DMARC)"
+				res.Warning = "неподтверждённый заголовок сообщает о провале проверки подлинности отправителя (SPF/DKIM/DMARC)"
 			}
 			return res
 		}
@@ -399,17 +481,10 @@ func parseTrustedAuthResults(headers []string, accountTrustedHosts string) mailA
 	}
 }
 
-func generateOutgoingMessageID(sender string, ownerID, messageID, revision int64) string {
-	domain := "local.invalid"
-	if at := strings.LastIndexByte(sender, '@'); at >= 0 && at+1 < len(sender) {
-		cand := strings.ToLower(strings.TrimSpace(sender[at+1:]))
-		if cand != "" && !strings.ContainsAny(cand, " \r\n<>@") {
-			domain = cand
-		}
-	}
-	buf := make([]byte, 8)
-	_, _ = rand.Read(buf)
-	return fmt.Sprintf("<aisec.%d.%d.%d.%s@%s>", ownerID, messageID, revision, hex.EncodeToString(buf), domain)
+func generateOutgoingMessageID() string {
+	buf := make([]byte, 16)
+	rand.Read(buf)
+	return fmt.Sprintf("<aisec.%s@local.invalid>", hex.EncodeToString(buf))
 }
 
 func (s mailStore) listAttachments(ctx context.Context, messageID int64) ([]messageAttachment, error) {
@@ -441,12 +516,14 @@ func handleDownloadAttachment(w http.ResponseWriter, r *http.Request, store mail
 	if !ok {
 		return
 	}
-	var filename, contentType, blockedReason string
+	var filename, contentType, blockedReason, digest string
 	var content []byte
-	err := store.db.QueryRowContext(r.Context(), `SELECT filename, content_type, blocked_reason, content
+	err := store.db.QueryRowContext(r.Context(), `SELECT filename, content_type, blocked_reason, content,sha256
 		FROM message_attachments
-		WHERE owner_id=? AND message_id=? AND id=?`, store.ownerID, message.ID, attID).
-		Scan(&filename, &contentType, &blockedReason, &content)
+		WHERE owner_id=? AND message_id=? AND id=? AND EXISTS (
+			SELECT 1 FROM messages WHERE owner_id=message_attachments.owner_id AND id=message_attachments.message_id AND deleted_at IS NULL
+		)`, store.ownerID, message.ID, attID).
+		Scan(&filename, &contentType, &blockedReason, &content, &digest)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "вложение не найдено")
 		return
@@ -454,6 +531,14 @@ func handleDownloadAttachment(w http.ResponseWriter, r *http.Request, store mail
 	if err != nil {
 		writeActionError(w, err)
 		return
+	}
+	if blockedReason == "" {
+		filename = sanitizeAttachmentFilename(filename, 1)
+		blockedReason = inspectAttachment(filename, contentType, content)
+		sum := sha256.Sum256(content)
+		if digest != hex.EncodeToString(sum[:]) {
+			blockedReason = "integrity_error"
+		}
 	}
 	if blockedReason != "" || len(content) == 0 {
 		writeJSON(w, http.StatusForbidden, map[string]string{
@@ -485,11 +570,20 @@ func parseAuthResultsJSON(raw string) *mailAuthResults {
 	if json.Unmarshal([]byte(trimmed), &res) != nil {
 		return nil
 	}
+	// Rows written by older builds may have treated a matching name as proof.
+	res.Trusted = false
+	res.CryptographicallyVerified = false
+	if res.Source != "none" {
+		res.Source = "unverified_header"
+	}
 	return &res
 }
 
 func normalizeSyncMode(raw string) (string, error) {
 	mode := strings.ToLower(strings.TrimSpace(raw))
+	if mode == "unseen_only" {
+		mode = "unseen"
+	}
 	if mode == "" {
 		return "all", nil
 	}

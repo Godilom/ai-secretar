@@ -26,10 +26,10 @@ type fakeV053Fetcher struct {
 }
 
 type fakeV053Batch struct {
-	mbox  fetchedMailbox
-	msgs  []fetchedMessage
-	more  bool
-	err   error
+	mbox fetchedMailbox
+	msgs []fetchedMessage
+	more bool
+	err  error
 }
 
 func (f *fakeV053Fetcher) FetchBatch(ctx context.Context, account mailAccount, password string, isKnown func(uidvalidity, uid uint32) (bool, error)) (fetchedMailbox, []fetchedMessage, bool, error) {
@@ -302,7 +302,7 @@ func TestV053AttachmentsSafetyAndThreeOwnerIsolation(t *testing.T) {
 	_ = tx.Commit()
 	migrationExec(t, database, `UPDATE mail_accounts SET imap_host='imap.example.com', imap_port=993, imap_username='a@example.com' WHERE owner_id=? AND id=101`, aliceID)
 
-	safePayload := base64.StdEncoding.EncodeToString([]byte("Invoice PDF contents"))
+	safePayload := base64.StdEncoding.EncodeToString([]byte("%PDF-1.4\nInvoice PDF contents"))
 	exePayload := base64.StdEncoding.EncodeToString([]byte("MZ-fake-executable"))
 	oversized := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("A"), maxAttachmentBytes+100))
 
@@ -390,7 +390,7 @@ func TestV053AttachmentsSafetyAndThreeOwnerIsolation(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+aliceTok)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != 200 || rec.Body.String() != "Invoice PDF contents" {
+	if rec.Code != 200 || rec.Body.String() != "%PDF-1.4\nInvoice PDF contents" {
 		t.Fatalf("safe attachment download failed: %d %q", rec.Code, rec.Body.String())
 	}
 	if !strings.Contains(rec.Header().Get("Content-Disposition"), "attachment") || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "sandbox") {
@@ -427,12 +427,12 @@ func TestV053TrustedAuthenticationResultsOnly(t *testing.T) {
 
 	// Trusted host header parsed honestly with CryptographicallyVerified=false and warning on dmarc=fail.
 	trustedFail := parseTrustedAuthResults([]string{"mx1.mx.yandex.ru; spf=fail dkim=fail dmarc=fail"}, "mx.yandex.ru")
-	if !trustedFail.Trusted || trustedFail.Source != "trusted_header" || trustedFail.CryptographicallyVerified || trustedFail.DMARC != "fail" || trustedFail.Warning == "" {
+	if trustedFail.Trusted || trustedFail.Source != "unverified_header" || trustedFail.CryptographicallyVerified || trustedFail.DMARC != "fail" || trustedFail.Warning == "" {
 		t.Fatalf("trusted fail auth header not parsed properly: %+v", trustedFail)
 	}
 
 	trustedPass := parseTrustedAuthResults([]string{"mx.yandex.ru; spf=pass dkim=pass dmarc=pass"}, "mx.yandex.ru")
-	if !trustedPass.Trusted || trustedPass.SPF != "pass" || trustedPass.DKIM != "pass" || trustedPass.DMARC != "pass" || trustedPass.CryptographicallyVerified || trustedPass.Warning != "" {
+	if trustedPass.Trusted || trustedPass.SPF != "pass" || trustedPass.DKIM != "pass" || trustedPass.DMARC != "pass" || trustedPass.CryptographicallyVerified || trustedPass.Warning != "" {
 		t.Fatalf("trusted pass auth header mismatch: %+v", trustedPass)
 	}
 }

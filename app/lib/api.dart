@@ -3,6 +3,10 @@ import 'client_storage.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 
 import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:cryptography/cryptography.dart';
+
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -238,7 +242,10 @@ class ApiClient {
     return _decodeResponse(resp, notifyUnauthorized: notifyUnauthorized);
   }
 
-  dynamic _decodeResponse(http.Response resp, {bool notifyUnauthorized = true}) {
+  dynamic _decodeResponse(
+    http.Response resp, {
+    bool notifyUnauthorized = true,
+  }) {
     final text = utf8.decode(resp.bodyBytes);
     dynamic data;
     if (text.isNotEmpty) {
@@ -494,6 +501,44 @@ class ApiClient {
     return data.map((e) => Email.fromJson(e as Map<String, dynamic>)).toList();
   }
 
+  Future<Uint8List> downloadAttachment(
+    int messageId,
+    EmailAttachment attachment,
+  ) async {
+    if (!attachment.downloadable || attachment.blockedReason.isNotEmpty) {
+      throw ApiException(403, 'Attachment blocked');
+    }
+    final response = await _sendRaw(
+      'GET',
+      '/api/emails/$messageId/attachments/${attachment.id}',
+    );
+    if (response.statusCode >= 400) _decodeResponse(response);
+    final data = response.bodyBytes;
+    if (response.statusCode != 200 ||
+        response.headers['content-type'] != 'application/octet-stream' ||
+        data.isEmpty ||
+        data.length > 2 * 1024 * 1024 ||
+        data.length != attachment.sizeBytes) {
+      throw ApiException(
+        0,
+        'Invalid attachment',
+        kind: ApiErrorKind.invalidResponse,
+      );
+    }
+    final hash = await Sha256().hash(data);
+    final digest = hash.bytes
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+    if (digest != attachment.sha256) {
+      throw ApiException(
+        0,
+        'Attachment integrity check failed',
+        kind: ApiErrorKind.invalidResponse,
+      );
+    }
+    return data;
+  }
+
   Future<Email> email(int uid) async =>
       Email.fromJson(await _send('GET', '/api/emails/$uid'));
 
@@ -558,6 +603,7 @@ class ApiClient {
     if (cursor != null && cursor.isNotEmpty) {
       params.add('cursor=${Uri.encodeQueryComponent(cursor)}');
     }
+    params.add('envelope=1');
     final resp = await _sendRaw('GET', '/api/emails?${params.join('&')}');
     final data = _decodeResponse(resp);
     if (data is Map<String, dynamic>) {
@@ -568,7 +614,8 @@ class ApiClient {
         items: items,
         nextCursor: data['next_cursor'] as String? ?? '',
         hasMore: data['has_more'] as bool? ?? false,
-        totalMatching: (data['total_matching'] as num?)?.toInt() ?? items.length,
+        totalMatching:
+            (data['total_matching'] as num?)?.toInt() ?? items.length,
         counts: data['counts'] is Map<String, dynamic>
             ? EmailCounts.fromJson(data['counts'] as Map<String, dynamic>)
             : null,
@@ -594,9 +641,10 @@ class ApiClient {
       final suffix = accountId != null && accountId > 0
           ? '?account_id=$accountId'
           : '';
-      final data =
-          await _send('GET', '/api/emails/counts$suffix')
-              as Map<String, dynamic>;
+      final data = await _send(
+        'GET',
+        '/api/emails/counts$suffix',
+      ) as Map<String, dynamic>;
       return EmailCounts.fromJson(data);
     } on ApiException catch (e) {
       if (e.statusCode == 404) return null;
@@ -610,15 +658,14 @@ class ApiClient {
     bool apply = false,
   }) async => SentCheckResult.fromJson(
     await _send(
-          'POST',
-          '/api/emails/$uid/reconcile',
-          body: {
-            'action': 'check_sent',
-            'apply': apply,
-            'expected_revision': revision,
-          },
-        )
-        as Map<String, dynamic>,
+      'POST',
+      '/api/emails/$uid/reconcile',
+      body: {
+        'action': 'check_sent',
+        'apply': apply,
+        'expected_revision': revision,
+      },
+    ) as Map<String, dynamic>,
   );
 
   Future<CalendarReconcileResult> reconcileCalendar(
@@ -629,24 +676,24 @@ class ApiClient {
     String? calendarEventId,
   }) async => CalendarReconcileResult.fromJson(
     await _send(
-          'POST',
-          '/api/emails/$uid/calendar/reconcile',
-          body: {
-            'action': action,
-            'apply': apply,
-            'expected_revision': revision,
-            if (calendarEventId != null && calendarEventId.isNotEmpty)
-              'calendar_event_id': calendarEventId,
-          },
-        )
-        as Map<String, dynamic>,
+      'POST',
+      '/api/emails/$uid/calendar/reconcile',
+      body: {
+        'action': action,
+        'apply': apply,
+        'expected_revision': revision,
+        if (calendarEventId != null && calendarEventId.isNotEmpty)
+          'calendar_event_id': calendarEventId,
+      },
+    ) as Map<String, dynamic>,
   );
 
   Future<List<CalendarUnknownOp>> unknownCalendarOps() async {
     try {
-      final data =
-          await _send('GET', '/api/calendar/operations/unknown')
-              as Map<String, dynamic>;
+      final data = await _send(
+        'GET',
+        '/api/calendar/operations/unknown',
+      ) as Map<String, dynamic>;
       return ((data['operations'] as List?) ?? const [])
           .whereType<Map<String, dynamic>>()
           .map(CalendarUnknownOp.fromJson)
@@ -662,17 +709,11 @@ class ApiClient {
     int revision,
     String action, {
     bool apply = false,
-  }) async =>
-      await _send(
-            'POST',
-            '/api/calendar/operations/$opId/reconcile',
-            body: {
-              'action': action,
-              'apply': apply,
-              'expected_revision': revision,
-            },
-          )
-          as Map<String, dynamic>;
+  }) async => await _send(
+    'POST',
+    '/api/calendar/operations/$opId/reconcile',
+    body: {'action': action, 'apply': apply, 'expected_revision': revision},
+  ) as Map<String, dynamic>;
 
   Future<Email> reconcileMessage(
     int uid,

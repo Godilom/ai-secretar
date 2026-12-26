@@ -53,6 +53,7 @@ class _EmailsScreenState extends State<EmailsScreen> {
   String _nextCursor = '';
   bool _hasMore = false;
   bool _loadingMore = false;
+  bool _serverPage = false;
   _MailCategory _category = _MailCategory.waiting;
   int? _accountFilter;
   bool _loading = true;
@@ -153,7 +154,12 @@ class _EmailsScreenState extends State<EmailsScreen> {
 
   int _request = 0;
   void _searchChanged(String value) {
-    setState(() => _request++);
+    setState(() {
+      _request++;
+      _nextCursor = '';
+      _hasMore = false;
+      _loadingMore = false;
+    });
     _reloadSoon?.cancel();
     _reloadSoon = Timer(const Duration(milliseconds: 250), _load);
   }
@@ -180,6 +186,9 @@ class _EmailsScreenState extends State<EmailsScreen> {
   Future<void> _load() async {
     if (!mounted) return;
     final request = ++_request;
+    _loadingMore = false;
+    _hasMore = false;
+    _nextCursor = '';
     try {
       final page = await widget.api.emailPage(
         limit: 40,
@@ -196,6 +205,7 @@ class _EmailsScreenState extends State<EmailsScreen> {
       widget.onWaitingChanged?.call(waiting);
       setState(() {
         _emails = page.items;
+        _serverPage = page.counts != null;
         _serverCounts = counts;
         _nextCursor = page.nextCursor;
         _hasMore = page.hasMore;
@@ -204,7 +214,7 @@ class _EmailsScreenState extends State<EmailsScreen> {
     } on ApiException catch (e) {
       if (mounted && request == _request) setState(() => _error = e.message);
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && request == _request) setState(() => _loading = false);
     }
   }
 
@@ -228,6 +238,7 @@ class _EmailsScreenState extends State<EmailsScreen> {
       }
       setState(() {
         _emails = merged;
+        _serverCounts = page.counts ?? _serverCounts;
         _nextCursor = page.nextCursor;
         _hasMore = page.hasMore;
         _error = null;
@@ -235,7 +246,7 @@ class _EmailsScreenState extends State<EmailsScreen> {
     } on ApiException catch (e) {
       if (mounted && request == _request) setState(() => _error = e.message);
     } finally {
-      if (mounted) setState(() => _loadingMore = false);
+      if (mounted && request == _request) setState(() => _loadingMore = false);
     }
   }
 
@@ -340,17 +351,26 @@ class _EmailsScreenState extends State<EmailsScreen> {
     }
   }
 
+  // Compatibility for older servers returning an unfiltered array.
   List<Email> get _shown {
     final q = _search.text.trim().toLowerCase();
     return _emails.where((e) {
       if (_accountFilter != null && e.accountId != _accountFilter) return false;
       final catMatch = switch (_category) {
-        _MailCategory.waiting => e.needsDecision,
+        _MailCategory.waiting => e.needsDecision || e.busy,
         _MailCategory.all => true,
-        _MailCategory.drafts => e.hasDraft,
+        _MailCategory.drafts => const {
+          'drafting',
+          'draft_ready',
+          'draft_failed',
+        }.contains(e.status),
         _MailCategory.urgent => e.isUrgent && e.status != 'spam',
-        _MailCategory.sent => e.status == 'sent' || e.status == 'send_unknown',
-        _MailCategory.spam => e.status == 'spam' || e.suspicious,
+        _MailCategory.sent => const {
+          'sent',
+          'sending',
+          'send_unknown',
+        }.contains(e.status),
+        _MailCategory.spam => e.status == 'spam',
       };
       if (!catMatch) return false;
       if (q.isEmpty) return true;
@@ -367,7 +387,7 @@ class _EmailsScreenState extends State<EmailsScreen> {
     final drafts =
         _serverCounts?.drafts ?? _emails.where((e) => e.hasDraft).length;
     final urgent = _serverCounts?.urgent ?? 0;
-    final shown = _shown;
+    final shown = _serverCounts != null && _serverPage ? _emails : _shown;
     final activeAccounts = widget.accounts.where((a) => !a.archived).toList();
     final wide = MediaQuery.sizeOf(context).width >= 840;
 
@@ -606,7 +626,7 @@ class _EmailsScreenState extends State<EmailsScreen> {
                     )
                   : null)
             : TextButton(
-                onPressed: () => setState(() => _category = _MailCategory.all),
+                onPressed: () => _selectCategory(_MailCategory.all),
                 child: Text(_s.t('Показать все письма', 'Show all emails')),
               ),
       );

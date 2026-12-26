@@ -17,6 +17,40 @@ from unittest import mock
 
 @unittest.skipUnless(importlib.util.find_spec("cryptography"), "run in pinned Agent venv")
 class ProtectedBackupTests(unittest.TestCase):
+    def test_attachment_growth_preserves_prior_backup(self):
+        from protected_backup import backup, restore
+        with tempfile.TemporaryDirectory(prefix="aisec-attachment-growth-") as temporary:
+            root = Path(temporary)
+            instance = root / "instance"
+            core = instance / "core/secretary.db"
+            calendar = instance / "calendar/calendar.db"
+            for path in (core, calendar):
+                path.parent.mkdir(parents=True)
+                with closing(sqlite3.connect(path)) as db:
+                    db.execute("CREATE TABLE message_attachments(content BLOB)")
+            with closing(sqlite3.connect(core)) as db:
+                db.execute("INSERT INTO message_attachments VALUES(zeroblob(2097152))")
+                db.commit()
+            config = root / "instance.env"
+            config.write_text("MAIL_CREDENTIALS_KEY=" + secrets.token_hex(32), encoding="ascii")
+            key = root / "backup.key"
+            key.write_text(secrets.token_hex(32), encoding="ascii")
+            output = root / "first.aisec-backup"
+            backup(instance, config, key, output)
+            original = output.read_bytes()
+            with closing(sqlite3.connect(core)) as db:
+                db.execute("INSERT INTO message_attachments VALUES(zeroblob(2097152))")
+                db.commit()
+            with mock.patch("protected_backup.MAX_BYTES", 3 * 1024**2):
+                with self.assertRaisesRegex(ValueError, "exceeds"):
+                    backup(instance, config, key, root / "second.aisec-backup")
+            self.assertFalse((root / "second.aisec-backup").exists())
+            self.assertEqual(output.read_bytes(), original)
+            restored = root / "restored"
+            restore(output, key, restored)
+            with closing(sqlite3.connect(restored / "core/secretary.db")) as db:
+                self.assertEqual(db.execute("SELECT length(content) FROM message_attachments").fetchall(), [(2097152,)])
+
     def test_authenticated_restore_with_keyring_and_identity(self):
         from protected_backup import backup, restore
         from keyring import advance

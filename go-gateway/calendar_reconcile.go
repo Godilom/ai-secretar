@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -82,15 +83,12 @@ func recordUnknownCalendarOpTx(ctx context.Context, tx *sql.Tx, j durableJob, co
 			end = *p.Update.End
 		}
 	}
-	opKey := p.Create.IdempotencyKey
-	if opKey == "" {
-		opKey = j.Key
-	}
+	opKey := j.Key
 	_, err := tx.ExecContext(ctx, `INSERT INTO calendar_operations(
 		owner_id, operation_key, operation, event_id, title, start_rfc3339, end_rfc3339, timezone, status, last_error_code, updated_at)
 		VALUES(?,?,?,?,?,?,?,?,'unknown',?,unixepoch())
 		ON CONFLICT(owner_id, operation_key) DO UPDATE SET
-			status='unknown', last_error_code=excluded.last_error_code, updated_at=unixepoch()`,
+			status='unknown', last_error_code=excluded.last_error_code, updated_at=unixepoch(),revision=calendar_operations.revision+1,resolved_decision=''`,
 		j.OwnerID, opKey, op, eventID, title, start, end, tz, code)
 	return err
 }
@@ -181,11 +179,17 @@ func (api *mailAPI) findMessageEventInCalendar(ctx context.Context, caller calen
 		if err != nil {
 			return nil, err
 		}
+		var match *calendarEvent
 		for i := range res.Events {
 			if res.Events[i].SourceRef == sourceRef {
-				ev := res.Events[i]
-				return &ev, nil
+				if match != nil {
+					return nil, errJobConflict
+				}
+				match = &res.Events[i]
 			}
+		}
+		if match != nil {
+			return match, nil
 		}
 	}
 	// Fallback: inspect a broad window around meeting_start (or now +/- 30 days) for source_ref match.
@@ -205,13 +209,16 @@ func (api *mailAPI) findMessageEventInCalendar(ctx context.Context, caller calen
 	if err != nil {
 		return nil, err
 	}
+	var match *calendarEvent
 	for i := range res.Events {
 		if res.Events[i].SourceRef == sourceRef {
-			ev := res.Events[i]
-			return &ev, nil
+			if match != nil {
+				return nil, errJobConflict
+			}
+			match = &res.Events[i]
 		}
 	}
-	return nil, nil
+	return match, nil
 }
 
 // POST /api/emails/{id}/calendar/reconcile — verifies and reconciles calendar_status='unknown'
@@ -227,7 +234,7 @@ func (api *mailAPI) reconcileMessageCalendar(w http.ResponseWriter, r *http.Requ
 	if !decodeMailInput(w, r, &in) {
 		return
 	}
-	if in.ExpectedRevision != message.Revision {
+	if in.ExpectedRevision <= 0 || in.ExpectedRevision != message.Revision {
 		writeError(w, http.StatusConflict, "stale revision")
 		return
 	}
@@ -251,8 +258,32 @@ func (api *mailAPI) reconcileMessageCalendar(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	var linkTitle string
-	_ = db.QueryRowContext(r.Context(), `SELECT title FROM message_calendar_links WHERE owner_id=? AND message_id=?`, store.ownerID, message.ID).Scan(&linkTitle)
+	var linkTitle, linkID, tz string
+	err = db.QueryRowContext(r.Context(), `SELECT title,calendar_event_id,timezone FROM message_calendar_links WHERE owner_id=? AND message_id=? AND status='unknown'`, store.ownerID, message.ID).Scan(&linkTitle, &linkID, &tz)
+	if err != nil {
+		writeActionError(w, err)
+		return
+	}
+	if tz != "" {
+		caller.Timezone = tz
+	}
+	want := calendarCreateParams{Title: linkTitle, Start: message.MeetingStart, End: message.MeetingEnd, Timezone: tz, Source: "email", SourceRef: fmt.Sprintf("message:%d", message.ID)}
+	var payload string
+	err = db.QueryRowContext(r.Context(), `SELECT payload FROM durable_jobs WHERE owner_id=? AND message_id=? AND kind='calendar_message' AND status='dead' ORDER BY id DESC LIMIT 1`, store.ownerID, message.ID).Scan(&payload)
+	if err == nil {
+		var request queuedCalendar
+		if json.Unmarshal([]byte(payload), &request) != nil || request.Create.SourceRef != want.SourceRef {
+			writeError(w, 409, "calendar intent mismatch")
+			return
+		}
+		want = request.Create
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		writeActionError(w, err)
+		return
+	}
+	matches := func(ev calendarEvent) bool {
+		return (linkID == "" || linkID == ev.ID) && (message.CalendarEventID == "" || message.CalendarEventID == ev.ID) && matchesCreate(ev, want)
+	}
 
 	switch action {
 	case "verify":
@@ -269,6 +300,10 @@ func (api *mailAPI) reconcileMessageCalendar(w http.ResponseWriter, r *http.Requ
 				"message":   message,
 				"next_hint": "Событие не найдено в Calendar MCP; выберите confirm_absent для сброса или проверьте календарь вручную.",
 			})
+			return
+		}
+		if !matches(*found) {
+			writeJSON(w, 200, map[string]any{"verified": false, "found": true, "resolved": false, "next_hint": "Параметры встречи не совпадают. Проверьте календарь вручную."})
 			return
 		}
 		if !in.Apply {
@@ -308,6 +343,10 @@ func (api *mailAPI) reconcileMessageCalendar(w http.ResponseWriter, r *http.Requ
 		ev, err := svc.GetScopedEvent(r.Context(), caller, evID, caller.Timezone)
 		if err != nil {
 			writeCalendarError(w, settings.Language, err)
+			return
+		}
+		if ev.ID != evID || !matches(ev) {
+			writeError(w, 409, "calendar intent mismatch")
 			return
 		}
 		updated, err := applyMessageCalendarReconcile(r.Context(), store, message.ID, message.Revision, "created", ev.ID, "confirm_created", true, note, &ev)
@@ -476,7 +515,7 @@ func (api *mailAPI) reconcileCalendarOperation(w http.ResponseWriter, r *http.Re
 		writeActionError(w, err)
 		return
 	}
-	if in.ExpectedRevision != op.Revision {
+	if in.ExpectedRevision <= 0 || in.ExpectedRevision != op.Revision {
 		writeError(w, http.StatusConflict, "stale revision")
 		return
 	}
@@ -498,8 +537,20 @@ func (api *mailAPI) reconcileCalendarOperation(w http.ResponseWriter, r *http.Re
 			return
 		}
 		var foundEvent *calendarEvent
+		var intent queuedCalendar
+		var payload string
+		err := db.QueryRowContext(r.Context(), `SELECT payload FROM durable_jobs WHERE owner_id=? AND kind=? AND dedupe_key=? AND status='dead'`, ownerID, "calendar_"+op.Operation, op.OperationKey).Scan(&payload)
+		hasIntent := err == nil && json.Unmarshal([]byte(payload), &intent) == nil
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			writeActionError(w, err)
+			return
+		}
+		tz := op.Timezone
+		if tz == "" {
+			tz = caller.Timezone
+		}
 		if op.EventID != "" {
-			ev, gerr := svc.GetScopedEvent(r.Context(), caller, op.EventID, caller.Timezone)
+			ev, gerr := svc.GetScopedEvent(r.Context(), caller, op.EventID, tz)
 			if gerr == nil {
 				foundEvent = &ev
 			} else {
@@ -509,36 +560,36 @@ func (api *mailAPI) reconcileCalendarOperation(w http.ResponseWriter, r *http.Re
 					return
 				}
 			}
-		} else if op.Title != "" {
-			res, serr := svc.SearchScopedEvents(r.Context(), caller, op.Title, "", "", caller.Timezone)
+		} else if op.Operation == "create" && hasIntent && intent.Create.SourceRef != "" {
+			res, serr := svc.SearchScopedEvents(r.Context(), caller, op.Title, "", "", tz)
 			if serr != nil {
 				writeCalendarError(w, settings.Language, serr)
 				return
 			}
 			for i := range res.Events {
-				if res.Events[i].Title == op.Title {
-					ev := res.Events[i]
-					foundEvent = &ev
-					break
+				if res.Events[i].SourceRef == intent.Create.SourceRef {
+					if foundEvent != nil {
+						writeError(w, 409, "ambiguous calendar events")
+						return
+					}
+					foundEvent = &res.Events[i]
 				}
 			}
 		}
-		applied := (op.Operation == "delete" && foundEvent == nil) || (op.Operation != "delete" && foundEvent != nil)
-		if !in.Apply {
-			writeJSON(w, http.StatusOK, map[string]any{
-				"verified":         true,
-				"event_exists":     foundEvent != nil,
-				"inferred_applied": applied,
-				"event":            foundEvent,
-				"resolved":         false,
-				"operation":        op,
-			})
+		applied := op.Operation == "delete" && op.EventID != "" && foundEvent == nil
+		if foundEvent != nil && hasIntent {
+			switch op.Operation {
+			case "create":
+				applied = matchesCreate(*foundEvent, intent.Create) && (op.EventID == "" || op.EventID == foundEvent.ID)
+			case "update":
+				applied = matchesUpdate(*foundEvent, intent)
+			}
+		}
+		if !in.Apply || !applied {
+			writeJSON(w, 200, map[string]any{"verified": applied, "event_exists": foundEvent != nil, "inferred_applied": applied, "event": foundEvent, "resolved": false, "operation": op})
 			return
 		}
-		decision := "confirm_not_applied"
-		if applied {
-			decision = "confirm_applied"
-		}
+		decision := "confirm_applied"
 		evID := op.EventID
 		if foundEvent != nil {
 			evID = foundEvent.ID
@@ -584,6 +635,14 @@ func commitCalendarOpReconcile(ctx context.Context, ownerID, opID, expectedRev i
 	if n, _ := res.RowsAffected(); n != 1 {
 		return errStalePreview
 	}
+	if operation == "delete" && decision == "confirm_applied" && eventID != "" {
+		if _, err = tx.ExecContext(ctx, `UPDATE messages SET calendar_event_id='',calendar_status='',revision=revision+1 WHERE owner_id=? AND calendar_event_id=? AND calendar_status='created'`, ownerID, eventID); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM message_calendar_links WHERE owner_id=? AND calendar_event_id=? AND status='created'`, ownerID, eventID); err != nil {
+			return err
+		}
+	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO calendar_reconciliations(
 		owner_id, operation_id, calendar_event_id, operation, decision, verified_via_mcp, previous_status, resolved_status, expected_revision, note)
 		VALUES(?,?,?,?,?,?,'unknown','resolved',?,?)`,
@@ -591,6 +650,71 @@ func commitCalendarOpReconcile(ctx context.Context, ownerID, opID, expectedRev i
 		return err
 	}
 	return tx.Commit()
+}
+
+func calendarInstant(raw, tz string) (time.Time, bool) {
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t, true
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil || tz == "" {
+		return time.Time{}, false
+	}
+	t, err := time.ParseInLocation("2006-01-02 15:04", raw, loc)
+	if err != nil || t.Format("2006-01-02 15:04") != raw {
+		return time.Time{}, false
+	}
+	// Ambiguous wall times require an explicit offset.
+	for _, delta := range []time.Duration{-time.Hour, time.Hour} {
+		if t.Add(delta).Format("2006-01-02 15:04") == raw {
+			return time.Time{}, false
+		}
+	}
+	return t, true
+}
+
+func matchesTime(expected, local, absolute, tz string) bool {
+	want, ok := calendarInstant(expected, tz)
+	if !ok {
+		return false
+	}
+	if absolute == "" {
+		absolute = local
+	}
+	got, ok := calendarInstant(absolute, tz)
+	return ok && want.Equal(got)
+}
+
+func matchesCreate(ev calendarEvent, p calendarCreateParams) bool {
+	if ev.ID == "" || p.SourceRef == "" || ev.SourceRef != p.SourceRef || ev.Source != p.Source || ev.Title != p.Title || ev.Description != p.Description || ev.Free != p.Free || ev.ExternalID != p.ExternalID || ev.Timezone != "" && ev.Timezone != p.Timezone {
+		return false
+	}
+	if !matchesTime(p.Start, ev.Start, ev.StartRFC3339, p.Timezone) {
+		return false
+	}
+	if p.End == "" && p.DurationMinutes > 0 {
+		start, ok := calendarInstant(p.Start, p.Timezone)
+		if !ok {
+			return false
+		}
+		p.End = start.Add(time.Duration(p.DurationMinutes) * time.Minute).Format(time.RFC3339)
+	}
+	return matchesTime(p.End, ev.End, ev.EndRFC3339, p.Timezone)
+}
+
+func matchesUpdate(ev calendarEvent, p queuedCalendar) bool {
+	u := p.Update
+	if ev.ID != p.ID || u.ExpectedRevision == nil || ev.Revision != *u.ExpectedRevision+1 {
+		return false
+	}
+	tz := p.Timezone
+	if u.Timezone != nil {
+		tz = *u.Timezone
+	}
+	return (u.Title == nil || *u.Title == ev.Title) && (u.Description == nil || *u.Description == ev.Description) &&
+		(u.Free == nil || *u.Free == ev.Free) && (u.Timezone == nil || ev.Timezone == tz) &&
+		(u.Start == nil || matchesTime(*u.Start, ev.Start, ev.StartRFC3339, tz)) &&
+		(u.End == nil || matchesTime(*u.End, ev.End, ev.EndRFC3339, tz))
 }
 
 // --- Safe DLQ Retention & Archiving Policy ---
@@ -606,7 +730,9 @@ func defaultDLQRetention() time.Duration {
 	return time.Duration(days) * 24 * time.Hour
 }
 
-// archiveDeadJobsTx moves dead jobs older than cutoffMs whose referenced messages are NOT
+const safeArchiveErrorSQL = `CASE WHEN error_code IN ('lease_expired','send_unknown','calendar_outcome_unknown','ai_unavailable','cancelled','account_changed','resource_changed','sync_disabled','calendar_unavailable','calendar_not_configured','calendar_auth_failed','analysis_unavailable','draft_failed','imap_error','imap_auth_failed') THEN error_code ELSE 'redacted' END`
+
+// archiveDeadJobs moves dead jobs older than cutoffMs whose referenced messages are NOT
 // still in an unresolved uncertain state (send_unknown / calendar_status='unknown') into
 // durable_jobs_archive, redacting payload/result/lease_token/session_hash.
 func archiveDeadJobs(ctx context.Context, database *sql.DB, ownerID int64, cutoffMs int64) (int64, error) {
@@ -621,12 +747,17 @@ func archiveDeadJobs(ctx context.Context, database *sql.DB, ownerID int64, cutof
 		AND (message_id IS NULL OR NOT EXISTS (
 			SELECT 1 FROM messages m
 			WHERE m.owner_id=durable_jobs.owner_id AND m.id=durable_jobs.message_id
-			  AND (m.status='send_unknown' OR m.calendar_status='unknown')
+			  AND (m.status IN ('sending','send_unknown') OR m.calendar_status IN ('adding','unknown') OR EXISTS(SELECT 1 FROM message_calendar_links l WHERE l.owner_id=m.owner_id AND l.message_id=m.id AND l.status IN ('adding','unknown')))
+		))
+		AND (kind NOT IN ('calendar_create','calendar_update','calendar_delete') OR NOT EXISTS (
+			SELECT 1 FROM calendar_operations o WHERE o.owner_id=durable_jobs.owner_id AND o.status='unknown'
 		))`
 
-	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO durable_jobs_archive(
+	if _, err = tx.ExecContext(ctx, `INSERT INTO durable_jobs_archive(
 		id, owner_id, account_id, message_id, kind, status, attempts, max_attempts, error_code, created_at, finished_at)
-		SELECT id, owner_id, account_id, message_id, kind, status, attempts, max_attempts, error_code, created_at, updated_at
+		SELECT id, owner_id, account_id, message_id, kind, status, attempts, max_attempts,
+		`+safeArchiveErrorSQL+`,
+		created_at, updated_at
 		FROM durable_jobs WHERE `+filter, cutoffMs, ownerID, ownerID); err != nil {
 		return 0, err
 	}
@@ -634,7 +765,16 @@ func archiveDeadJobs(ctx context.Context, database *sql.DB, ownerID int64, cutof
 	if err != nil {
 		return 0, err
 	}
-	archived, _ := res.RowsAffected()
+	archived, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	// Only retain bounded, redacted monitoring data. Reconciliation history is separate.
+	if _, err = tx.ExecContext(ctx, `DELETE FROM durable_jobs_archive WHERE id IN (
+		SELECT id FROM (SELECT id,row_number() OVER(PARTITION BY owner_id ORDER BY archived_at DESC,id DESC) AS rn
+		FROM durable_jobs_archive WHERE (?=0 OR owner_id=?)) WHERE rn>5000)`, ownerID, ownerID); err != nil {
+		return 0, err
+	}
 	if err = tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -643,7 +783,7 @@ func archiveDeadJobs(ctx context.Context, database *sql.DB, ownerID int64, cutof
 
 func (q *jobQueue) handleListDLQArchive(w http.ResponseWriter, r *http.Request) {
 	ownerID := currentUser(r).ID
-	rows, err := q.db.QueryContext(r.Context(), `SELECT id, coalesce(account_id,0), coalesce(message_id,0), kind, status, attempts, max_attempts, error_code, created_at, finished_at, archived_at
+	rows, err := q.db.QueryContext(r.Context(), `SELECT id, coalesce(account_id,0), coalesce(message_id,0), kind, status, attempts, max_attempts, `+safeArchiveErrorSQL+`, created_at, finished_at, archived_at
 		FROM durable_jobs_archive WHERE owner_id=? ORDER BY archived_at DESC, id DESC LIMIT 200`, ownerID)
 	if err != nil {
 		writeActionError(w, err)
@@ -676,11 +816,17 @@ func (q *jobQueue) handleArchiveDLQ(w http.ResponseWriter, r *http.Request) {
 		MinAgeSeconds int64 `json:"min_age_seconds"`
 	}
 	if r.Body != nil {
-		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in)
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, 400, "invalid archive request")
+			return
+		}
 	}
-	if in.MinAgeSeconds < 0 {
-		writeError(w, http.StatusBadRequest, "min_age_seconds не может быть отрицательным")
+	if in.MinAgeSeconds < 0 || in.MinAgeSeconds > 365*86400 {
+		writeError(w, http.StatusBadRequest, "min_age_seconds должен быть от 0 до 31536000")
 		return
+	}
+	if in.MinAgeSeconds == 0 {
+		in.MinAgeSeconds = int64(defaultDLQRetention().Seconds())
 	}
 	cutoffMs := q.now().Add(-time.Duration(in.MinAgeSeconds) * time.Second).UnixMilli()
 	archived, err := archiveDeadJobs(r.Context(), q.db, currentUser(r).ID, cutoffMs)

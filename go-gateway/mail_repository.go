@@ -16,6 +16,7 @@ type accountSyncState struct {
 	LastUIDValidity   uint32 `json:"last_uidvalidity"`
 	LastUID           uint32 `json:"last_uid"`
 	BackfillCompleted bool   `json:"backfill_completed"`
+	BackfillBefore    uint32 `json:"-"`
 	LastSyncRemoved   int    `json:"last_sync_removed"`
 	LastAttemptAt     string `json:"last_attempt_at,omitempty"`
 	LastSuccessAt     string `json:"last_success_at,omitempty"`
@@ -125,6 +126,7 @@ const mailAccountSelectSQL = `SELECT
  COALESCE(st.last_uidvalidity, 0),
  COALESCE(st.last_uid, 0),
  COALESCE(st.backfill_completed, 0),
+ COALESCE(st.backfill_before_uid,0),
  COALESCE(st.last_sync_removed, 0),
  COALESCE(st.last_attempt_at, 0),
  COALESCE(st.last_success_at, 0),
@@ -179,8 +181,9 @@ func (s mailStore) get(ctx context.Context, id int64) (scopedMessage, error) {
 		return message, err
 	}
 	if message.AttachmentCount > 0 {
-		if atts, aerr := s.listAttachments(ctx, message.ID); aerr == nil {
-			message.Attachments = atts
+		message.Attachments, err = s.listAttachments(ctx, message.ID)
+		if err != nil {
+			return message, err
 		}
 	}
 	return message, nil
@@ -197,7 +200,7 @@ func parsePageCursor(raw string) (int64, int64, bool) {
 	}
 	ts, err1 := strconv.ParseInt(tsStr, 10, 64)
 	id, err2 := strconv.ParseInt(idStr, 10, 64)
-	if err1 != nil || err2 != nil || id <= 0 {
+	if err1 != nil || err2 != nil || id <= 0 || ts < -62135596800 || ts > 253402300799 || raw != fmt.Sprintf("%d:%d", ts, id) {
 		return 0, 0, false
 	}
 	return ts, id, true
@@ -210,11 +213,11 @@ func formatPageCursor(m scopedMessage) string {
 func categoryWhereSQL(category string) string {
 	switch category {
 	case "waiting":
-		return ` AND status IN ('pending','drafting','draft_ready','draft_failed','sending','send_unknown')`
+		return ` AND (status IN ('pending','drafting','draft_ready','draft_failed','sending','send_unknown') OR calendar_status='unknown')`
 	case "drafts":
 		return ` AND status IN ('drafting','draft_ready','draft_failed')`
 	case "urgent":
-		return ` AND status <> 'spam' AND (lower(urgency) LIKE 'высок%' OR lower(urgency) LIKE 'срочн%' OR lower(urgency)='high' OR lower(urgency)='urgent')`
+		return ` AND status <> 'spam' AND (lower(urgency) LIKE 'высок%' OR lower(urgency) LIKE 'срочн%' OR urgency GLOB 'Высок*' OR urgency GLOB 'Срочн*' OR lower(urgency)='high' OR lower(urgency)='urgent')`
 	case "sent":
 		return ` AND status IN ('sent','sending','send_unknown')`
 	case "spam":
@@ -336,10 +339,10 @@ func (s mailStore) listPaginated(
 func (s mailStore) counts(ctx context.Context, accountID int64) (messageCounts, error) {
 	var c messageCounts
 	err := s.db.QueryRowContext(ctx, `SELECT
-		COALESCE(SUM(CASE WHEN status IN ('pending','drafting','draft_ready','draft_failed','sending','send_unknown') THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN status IN ('pending','drafting','draft_ready','draft_failed','sending','send_unknown') OR calendar_status='unknown' THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN status <> 'spam' THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN status IN ('drafting','draft_ready','draft_failed') THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN status <> 'spam' AND (lower(urgency) LIKE 'высок%' OR lower(urgency) LIKE 'срочн%' OR lower(urgency)='high' OR lower(urgency)='urgent') THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN status <> 'spam' AND (lower(urgency) LIKE 'высок%' OR lower(urgency) LIKE 'срочн%' OR urgency GLOB 'Высок*' OR urgency GLOB 'Срочн*' OR lower(urgency)='high' OR lower(urgency)='urgent') THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN status IN ('sent','sending','send_unknown') THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN status='spam' THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN status <> 'spam' AND is_unread=1 THEN 1 ELSE 0 END), 0),
@@ -371,7 +374,7 @@ func scanMailAccount(row interface{ Scan(...any) error }) (mailAccount, error) {
 		&createdAt, &updatedAt, &account.ConfigRevision,
 		&hasIMAP, &hasSMTP,
 		&account.Sync.Status, &account.Sync.LastUIDValidity, &account.Sync.LastUID,
-		&backfillInt, &account.Sync.LastSyncRemoved,
+		&backfillInt, &account.Sync.BackfillBefore, &account.Sync.LastSyncRemoved,
 		&lastAttempt, &lastSuccess, &account.Sync.LastErrorCode, &account.Sync.LastError,
 		&account.Sync.ConsecutiveErrors, &account.Sync.SyncedMessages, &account.Sync.PendingAI,
 	)

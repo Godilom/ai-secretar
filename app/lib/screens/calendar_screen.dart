@@ -90,14 +90,61 @@ class _CalendarScreenState extends State<CalendarScreen> {
     if (saved == true) _load();
   }
 
-  Future<void> _reconcileOp(CalendarUnknownOp op, String action, {bool apply = false}) async {
+  Future<void> _reconcileOp(
+    CalendarUnknownOp op,
+    String action, {
+    bool apply = false,
+  }) async {
+    if (action != 'verify') {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(_s.t('Подтвердить результат?', 'Confirm outcome?')),
+          content: Text(
+            action == 'confirm_applied'
+                ? _s.t(
+                    'Вы проверили, что операция выполнена?',
+                    'Have you verified the operation was applied?',
+                  )
+                : _s.t(
+                    'Вы проверили, что операция не выполнена? Повтор может создать дубликат.',
+                    'Have you verified the operation was not applied? A retry may create a duplicate.',
+                  ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(_s.cancel),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(_s.t('Подтвердить', 'Confirm')),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+    }
     try {
-      await widget.api.reconcileCalendarOp(op.id, op.revision, action, apply: apply);
+      final result = await widget.api.reconcileCalendarOp(
+        op.id,
+        op.revision,
+        action,
+        apply: apply,
+      );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            _s.t('Операция календаря сверена', 'Calendar operation reconciled'),
+            result['resolved'] == true
+                ? _s.t(
+                    'Операция календаря сверена',
+                    'Calendar operation reconciled',
+                  )
+                : _s.t(
+                    'Результат не подтверждён. Проверьте календарь вручную.',
+                    'Outcome unconfirmed. Check the calendar manually.',
+                  ),
           ),
         ),
       );
@@ -278,24 +325,34 @@ class _CalendarScreenState extends State<CalendarScreen> {
                     for (final op in _unknownOps)
                       Padding(
                         padding: const EdgeInsets.only(bottom: 6),
-                        child: Row(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Expanded(
-                              child: Text(
-                                '${op.operation}: ${op.title.isEmpty ? op.eventId : op.title}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
+                            Text(
+                              '${op.operation}: ${op.title.isEmpty ? op.eventId : op.title}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                             ),
-                            TextButton(
-                              onPressed: () =>
-                                  _reconcileOp(op, 'verify', apply: true),
-                              child: Text(_s.t('Проверить', 'Verify')),
-                            ),
-                            TextButton(
-                              onPressed: () =>
-                                  _reconcileOp(op, 'confirm_not_applied'),
-                              child: Text(_s.t('Сбросить', 'Reset')),
+                            Wrap(
+                              children: [
+                                TextButton(
+                                  onPressed: () =>
+                                      _reconcileOp(op, 'verify', apply: true),
+                                  child: Text(_s.t('Проверить', 'Verify')),
+                                ),
+                                TextButton(
+                                  onPressed: () =>
+                                      _reconcileOp(op, 'confirm_not_applied'),
+                                  child: Text(
+                                    _s.t('Не выполнено', 'Not applied'),
+                                  ),
+                                ),
+                                TextButton(
+                                  onPressed: () =>
+                                      _reconcileOp(op, 'confirm_applied'),
+                                  child: Text(_s.t('Выполнено', 'Applied')),
+                                ),
+                              ],
                             ),
                           ],
                         ),
@@ -389,7 +446,8 @@ class _EventCard extends StatelessWidget {
     final s = theme.colorScheme;
     final startDay = _day(event.start);
     final endDay = _day(event.end);
-    final isMultiDay = startDay.isNotEmpty && endDay.isNotEmpty && startDay != endDay;
+    final isMultiDay =
+        startDay.isNotEmpty && endDay.isNotEmpty && startDay != endDay;
     return Card(
       child: IntrinsicHeight(
         child: Row(
@@ -566,7 +624,8 @@ class _CalendarEventDialogState extends State<_CalendarEventDialog> {
   }
 
   String get _fullStart => '${_date.text.trim()} ${_startTime.text.trim()}';
-  String get _fullEnd => '${_endDate.text.trim().isEmpty ? _date.text.trim() : _endDate.text.trim()} ${_endTime.text.trim()}';
+  String get _fullEnd =>
+      '${_endDate.text.trim().isEmpty ? _date.text.trim() : _endDate.text.trim()} ${_endTime.text.trim()}';
 
   Future<void> _checkConflictsAndSlots() async {
     setState(() {

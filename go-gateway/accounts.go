@@ -736,6 +736,12 @@ func (api *mailAPI) updateAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if next.SyncMode != current.SyncMode || next.InitialBackfillDays != current.InitialBackfillDays || next.Folder != current.Folder {
+		if _, err = tx.ExecContext(ctx, `UPDATE mail_account_sync_state SET last_uid=0,backfill_completed=0,backfill_before_uid=0 WHERE owner_id=? AND account_id=? AND folder=?`, store.ownerID, id, next.Folder); err != nil {
+			writeActionError(w, err)
+			return
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		writeActionError(w, err)
 		return

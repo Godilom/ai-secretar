@@ -109,6 +109,10 @@ func (api *mailAPI) queueCalendar(w http.ResponseWriter, r *http.Request, caller
 			p.Create.IdempotencyKey = "core:" + reqKey
 			key = "req:" + reqKey
 		}
+		p.Create.SourceRef = "operation:" + key
+		if p.Create.Timezone == "" {
+			p.Create.Timezone = caller.Timezone
+		}
 	} else if explicit := strings.TrimSpace(r.Header.Get("Idempotency-Key")); explicit != "" {
 		// A client can distinguish a new, intentional update/delete from replay.
 		hash := sha256.Sum256([]byte(explicit))

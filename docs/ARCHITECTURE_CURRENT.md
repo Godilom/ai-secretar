@@ -67,6 +67,12 @@ TLS reverse proxy — отдельный процесс из образа Core, 
 
 ## Контур надёжности почты и календаря v0.5.3
 
-- Core SQLite `v11` добавляет управляемый backfill + инкрементальный UID-курсор (`sync_mode='all'`, `initial_backfill_days`), обработку смены `UIDVALIDITY` и `remote_deleted`, ограниченное извлечение вложений (`message_attachments`, `GET /api/emails/{id}/attachments/{att_id}` с `sandbox` CSP), доверенный парсинг `Authentication-Results` (`trusted_auth_hosts`, `cryptographically_verified: false`), сверку `send_unknown` через «Отправленные» (`action: "check_sent"` без авто-повтора), серверную сверку `calendar_status='unknown'` и `calendar_operations` с историей `calendar_reconciliations`, keyset-пагинацию `GET /api/emails` + `GET /api/emails/counts` и редактируемую архивацию DLQ (`durable_jobs_archive`, `GET/POST /api/jobs/dlq/archive`).
+- Core SQLite `v11` добавляет управляемый backfill + инкрементальный UID-курсор (`sync_mode='all'`, `initial_backfill_days`), обработку смены `UIDVALIDITY` и `remote_deleted`, ограниченное извлечение вложений (`message_attachments`, `GET /api/emails/{id}/attachments/{att_id}` с `sandbox` CSP), разбор неподтверждённых `Authentication-Results` (`trusted_auth_hosts`, `cryptographically_verified: false`), сверку `send_unknown` через «Отправленные» (`action: "check_sent"` без авто-повтора), серверную сверку `calendar_status='unknown'` и `calendar_operations` с историей `calendar_reconciliations`, keyset-пагинацию `GET /api/emails` + `GET /api/emails/counts` и редактируемую архивацию DLQ (`durable_jobs_archive`, `GET/POST /api/jobs/dlq/archive`).
 
-[Выпуск v0.5.3](RELEASE_V0.5.3.md)
+Почтовый API возвращает внутренний `messages.id` в полях `id` и `uid`. IMAP UID находится в `source_uid` и имеет смысл только вместе с владельцем, аккаунтом, папкой и эпохой. Flutter выбирает `id` и запрашивает страницы с `envelope=1`. Счётчики относятся ко всему выбранному аккаунту.
+
+В режиме `all` по умолчанию загружаются 30 дней истории. Смена режима, папки или глубины перезапускает отбор с сохранением квитанций. Для `unseen` повторно просматриваются непрочитанные UID, включая UID ниже курсора. Максимум 8 тел за цикл, до 6 МиБ на каждое, при количестве сообщений в папке до 250000. В режиме `all` перед сверкой удалений проверяется полный набор UID и стабильность STATUS. При изменении выборки запланирована следующая попытка.
+
+Совпадение `authserv-id` с `trusted_auth_hosts` разрешает разбор данных для отображения. Core не устанавливает подлинность заголовка, включая сохранённые ранее записи. Для сверки отправки нужен единственный точный Message-ID, сохранённый до SMTP. При неопределённом исходе календаря проверяется намерение операции, включая источник, время и ревизию. Для обоих вариантов сверки обязателен `expected_revision`.
+
+[Приёмка v0.5.3](REVIEW_V0.5.3.md) · [Выпуск v0.5.3](RELEASE_V0.5.3.md)

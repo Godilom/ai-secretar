@@ -48,7 +48,7 @@ def verify_migrations_and_backup_restore() -> None:
             "meeting_title TEXT DEFAULT '', meeting_start TEXT DEFAULT '', meeting_end TEXT DEFAULT '', "
             "calendar_note TEXT DEFAULT '', calendar_event_id TEXT DEFAULT '');"
             "INSERT INTO emails(uid,from_addr,subject,body,received_at,urgency,requires_confirmation,suggested_action,status,draft) "
-            "VALUES(77,'hist@example.invalid','Legacy Historical','body',100,'высокая',1,'reply','pending','');"
+            "VALUES(77,'hist@example.invalid','Legacy Historical','body',100,'РІС‹СЃРѕРєР°СЏ',1,'reply','pending','');"
             "CREATE TABLE processed_uids(uid INTEGER PRIMARY KEY);"
             "INSERT INTO processed_uids VALUES(77);"
             "CREATE TABLE users(id INTEGER PRIMARY KEY AUTOINCREMENT, login TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at INTEGER NOT NULL);"
@@ -120,26 +120,27 @@ def verify_migrations_and_backup_restore() -> None:
         assert rcal.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         rcal.close()
 
-        # 2. If local restored historical copies exist under .local/, verify them strictly read-only.
-        for label, src, module, expected_ver in [
-            ("core", ROOT / ".local/v035-backups/core-v6-copy.db", "go-gateway", 11),
-            ("calendar", ROOT / ".local/v035-backups/calendar-v1-copy.db", "calendar-mcp", 2),
-        ]:
-            if not src.is_file():
-                continue
-            before = _sha256(src)
-            copy_dst = t / f"ro-{label}.db"
-            _copy_ro_sqlite(src, copy_dst)
-            for _ in range(2):
-                run(["go", "run", ".", "migrate-db", str(copy_dst)], ROOT / module)
-            conn = sqlite3.connect(copy_dst)
-            try:
-                assert conn.execute("PRAGMA user_version").fetchone()[0] == expected_ver
-                assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-                assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
-            finally:
-                conn.close()
-            assert _sha256(src) == before, f"read-only source {src} changed!"
+        # Keep the default suite synthetic even when previous backups exist.
+        if os.environ.get("AISEC_VERIFY_HISTORICAL_COPIES") == "1":
+            for label, src, module, expected_ver in [
+                ("core", ROOT / ".local/v035-backups/core-v6-copy.db", "go-gateway", 11),
+                ("calendar", ROOT / ".local/v035-backups/calendar-v1-copy.db", "calendar-mcp", 2),
+            ]:
+                if not src.is_file():
+                    continue
+                before = _sha256(src)
+                copy_dst = t / f"ro-{label}.db"
+                _copy_ro_sqlite(src, copy_dst)
+                for _ in range(2):
+                    run(["go", "run", ".", "migrate-db", str(copy_dst)], ROOT / module)
+                conn = sqlite3.connect(copy_dst)
+                try:
+                    assert conn.execute("PRAGMA user_version").fetchone()[0] == expected_ver
+                    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+                    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+                finally:
+                    conn.close()
+                assert _sha256(src) == before, f"read-only source {src} changed!"
     print("[v0.3.5] Migrations, legacy preservation, and snapshot restore: PASS")
 
 
@@ -210,7 +211,8 @@ def verify_docker_network_isolation() -> None:
             ], check=True, cwd=ROOT)
             print("AGENT_LINUX_TZDATA_TESTS_OK")
         finally:
-            subprocess.run([*cmd, "down", "-v", "--timeout", "30"], check=False, cwd=ROOT)
+            subprocess.run([*cmd, "down", "--timeout", "30"], check=False, cwd=ROOT)
+            print(f"Fixture-only volumes retained under {project}")
     print("[v0.3.5] Docker network and secret boundaries: PASS")
 
 

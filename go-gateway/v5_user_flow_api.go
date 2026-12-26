@@ -324,8 +324,9 @@ func (api *mailAPI) purgeAccount(w http.ResponseWriter, r *http.Request) {
 	var blockers int
 	if err = tx.QueryRowContext(ctx, `SELECT
 		(SELECT count(*) FROM messages WHERE owner_id=? AND account_id=? AND (status IN ('sending','send_unknown') OR calendar_status IN ('adding','unknown') OR EXISTS (SELECT 1 FROM message_calendar_links l WHERE l.owner_id=messages.owner_id AND l.message_id=messages.id AND l.status IN ('adding','unknown'))))
-		+ (SELECT count(*) FROM durable_jobs WHERE owner_id=? AND account_id=? AND status IN ('pending','running','retrying'))`,
-		store.ownerID, id, store.ownerID, id).Scan(&blockers); err != nil {
+		+ (SELECT count(*) FROM durable_jobs WHERE owner_id=? AND account_id=? AND status IN ('pending','running','retrying'))
+		+ (SELECT count(*) FROM calendar_operations WHERE owner_id=? AND status='unknown')`,
+		store.ownerID, id, store.ownerID, id, store.ownerID).Scan(&blockers); err != nil {
 		writeActionError(w, err)
 		return
 	}
@@ -397,6 +398,16 @@ func (api *mailAPI) reconcileMessage(w http.ResponseWriter, r *http.Request, sto
 			writeActionError(w, ErrWrongStatus{message.Status})
 			return
 		}
+		if message.SentMessageID == "" {
+			writeJSON(w, 200, map[string]any{"checked": false, "supported": false, "resolved": false, "detail": "нет сохранённого Message-ID"})
+			return
+		}
+		_, release, err := api.app.accountOperations().acquire(r.Context(), accountGuardKey{store.ownerID, message.AccountID}, false, false)
+		if err != nil {
+			writeActionError(w, err)
+			return
+		}
+		defer release()
 		checker := api.sentFolderChecker()
 		if checker == nil {
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -440,7 +451,7 @@ func (api *mailAPI) reconcileMessage(w http.ResponseWriter, r *http.Request, sto
 			})
 			return
 		}
-		if outcome.Found && in.Apply {
+		if outcome.Supported && outcome.Found && outcome.MatchedUID != 0 && in.Apply {
 			updated, uerr := store.update(r.Context(), message.ID, message.Revision, "status=?", []any{"sent"}, "send_unknown")
 			if uerr != nil {
 				writeActionError(w, uerr)

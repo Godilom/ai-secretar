@@ -1,4 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:secretary_app/models.dart';
+import 'package:secretary_app/attachment_save.dart';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,6 +17,7 @@ import 'package:secretary_app/main.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _V053Gateway {
+  Completer<void>? delayedPage;
   bool calendarResolved = false;
   bool opResolved = false;
   int sentChecks = 0;
@@ -102,12 +109,15 @@ class _V053Gateway {
     },
   ];
 
-  http.Response _json(Object body, [int code = 200, Map<String, String>? hdr]) =>
-      http.Response.bytes(
-        utf8.encode(jsonEncode(body)),
-        code,
-        headers: {'content-type': 'application/json', ...?hdr},
-      );
+  http.Response _json(
+    Object body, [
+    int code = 200,
+    Map<String, String>? hdr,
+  ]) => http.Response.bytes(
+    utf8.encode(jsonEncode(body)),
+    code,
+    headers: {'content-type': 'application/json', ...?hdr},
+  );
 
   late final client = MockClient((req) async {
     final p = req.url.path;
@@ -116,7 +126,11 @@ class _V053Gateway {
       return _json({'error': 'нужно войти'}, 401);
     }
     if (p == '/api/me') {
-      return _json({'login': 'alice', 'owner_id': 1, 'instance_id': 'inst-v053'});
+      return _json({
+        'login': 'alice',
+        'owner_id': 1,
+        'instance_id': 'inst-v053',
+      });
     }
     if (p == '/api/settings') {
       return _json({
@@ -166,11 +180,13 @@ class _V053Gateway {
           'x-total-matching': '2',
         });
       }
+      if (delayedPage != null) await delayedPage!.future;
       // Include overlapping item 201 to prove client deduplication works cleanly!
-      return _json([page1Emails.first, ...page2Emails], 200, {
-        'x-has-more': '0',
-        'x-total-matching': '2',
-      });
+      return _json(
+        [page1Emails.first, ...page2Emails],
+        200,
+        {'x-has-more': '0', 'x-total-matching': '2'},
+      );
     }
     if (p == '/api/emails/201' && m == 'GET') {
       final copy = Map<String, dynamic>.from(page1Emails.first);
@@ -241,7 +257,11 @@ class _V053Gateway {
     }
     if (p == '/api/calendar/operations/91/reconcile' && m == 'POST') {
       opResolved = true;
-      return _json({'verified': true, 'resolved': true, 'decision': 'confirm_applied'});
+      return _json({
+        'verified': true,
+        'resolved': true,
+        'decision': 'confirm_applied',
+      });
     }
     return _json({'error': 'not found: $m $p'}, 404);
   });
@@ -254,118 +274,218 @@ void main() {
     await ClientStorage.writeSession('tok-v053', server: 'https://gw');
   });
 
-  testWidgets('server pagination, server counts, deduplication, attachments, auth & reconcile UI', (
-    tester,
-  ) async {
-    final gw = _V053Gateway();
+  test(
+    'attachment download checks session, hash and exclusive native save',
+    () async {
+      final api = ApiClient(
+        baseUrl: 'https://gw',
+        httpClient: MockClient((req) async {
+          expect(req.url.path, '/api/emails/51/attachments/2');
+          expect(req.headers['Authorization'], 'Bearer fixture');
+          return http.Response.bytes(
+            utf8.encode('abc'),
+            200,
+            headers: {'content-type': 'application/octet-stream'},
+          );
+        }),
+      )..token = 'fixture';
+      final att = EmailAttachment(
+        id: 2,
+        filename: 'file.txt',
+        contentType: 'text/plain',
+        sizeBytes: 3,
+        sha256:
+            'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+        downloadable: true,
+      );
+      final bytes = await api.downloadAttachment(51, att);
+      final directory = await Directory.systemTemp.createTemp('aisec-test-');
+      addTearDown(() => directory.delete(recursive: true));
+      final path = await saveInDirectory(directory, att.filename, bytes);
+      expect(await File(path).readAsString(), 'abc');
+      await expectLater(
+        saveInDirectory(directory, att.filename, Uint8List(2)),
+        throwsA(isA<FileSystemException>()),
+      );
+      await expectLater(
+        saveInDirectory(directory, '../outside', bytes),
+        throwsFormatException,
+      );
+      await expectLater(
+        api.downloadAttachment(
+          51,
+          EmailAttachment(
+            id: 2,
+            filename: 'bad.txt',
+            contentType: 'text/plain',
+            sizeBytes: 3,
+            downloadable: true,
+          ),
+        ),
+        throwsA(isA<ApiException>()),
+      );
+      expect(await File(path).readAsString(), 'abc');
+    },
+  );
+
+  testWidgets('stale page cannot repopulate a changed search', (tester) async {
+    final gateway = _V053Gateway()..delayedPage = Completer<void>();
     await tester.pumpWidget(
-      SecretaryApp(api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw')),
+      SecretaryApp(
+        api: ApiClient(httpClient: gateway.client, baseUrl: 'https://gw'),
+      ),
     );
     await tester.pumpAndSettle();
-
-    // Server counts show on category chips and "Загрузить ещё" appears for cursor pagination.
-    expect(find.text('Ждут решения (2)'), findsOneWidget);
+    await tester.tap(find.text('Загрузить ещё'));
+    await tester.pump();
+    await tester.enterText(find.byType(TextField).first, 'Договор');
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    gateway.delayedPage!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Письмо со второй страницы'), findsNothing);
     expect(find.text('Договор с вложениями'), findsOneWidget);
     expect(find.text('Загрузить ещё'), findsOneWidget);
-
-    // Load page 2 -> deduplicates overlapping UID 201 and appends UID 202.
-    await tester.tap(find.text('Загрузить ещё'));
-    await tester.pumpAndSettle();
-    expect(find.text('Договор с вложениями'), findsOneWidget);
-    expect(find.text('Письмо со второй страницы'), findsOneWidget);
-
-    // Open email 201 -> verify Sent check, attachments (safe + blocked), trusted auth header, and calendar unknown reconcile!
-    await tester.tap(find.text('Договор с вложениями'));
-    await tester.pumpAndSettle();
-
-    final list = find
-        .descendant(
-          of: find.byType(ListView),
-          matching: find.byType(Scrollable),
-        )
-        .first;
-
-    // Trigger Sent folder check (no auto-resend).
-    await tester.scrollUntilVisible(
-      find.text('Проверить «Отправленные»'),
-      250,
-      scrollable: list,
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Проверить «Отправленные»'));
-    await tester.pumpAndSettle();
-    expect(gw.sentChecks, 1);
-    expect(find.textContaining('UID 77'), findsOneWidget);
-
-    // Verify calendar_status='unknown' against Calendar MCP.
-    await tester.scrollUntilVisible(
-      find.text('Проверить в календаре'),
-      250,
-      scrollable: list,
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Проверить в календаре'));
-    await tester.pumpAndSettle();
-    expect(gw.calendarResolved, isTrue);
-
-    // Scroll to attachments & trusted auth header card.
-    await tester.scrollUntilVisible(
-      find.text('Вложения (2)'),
-      250,
-      scrollable: list,
-    );
-    await tester.pumpAndSettle();
-    expect(find.text('Вложения (2)'), findsOneWidget);
-    expect(find.text('contract.pdf'), findsOneWidget);
-    expect(find.text('macro.exe'), findsOneWidget);
-    expect(find.text('Заблокировано'), findsOneWidget);
-    await tester.scrollUntilVisible(
-      find.textContaining('SPF: pass'),
-      250,
-      scrollable: list,
-    );
-    await tester.pumpAndSettle();
-    expect(find.textContaining('mx.yandex.ru'), findsOneWidget);
-    expect(find.textContaining('SPF: pass'), findsOneWidget);
   });
 
-  testWidgets('calendar screen creates multi-day event and reconciles unknown calendar op', (
-    tester,
-  ) async {
-    final gw = _V053Gateway();
-    await tester.pumpWidget(
-      SecretaryApp(api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw')),
-    );
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.byIcon(Icons.calendar_month_outlined));
-    await tester.pumpAndSettle();
-
-    // Unknown standalone calendar op banner appears and reconciles.
-    expect(find.textContaining('Неподтверждённые операции календаря'), findsOneWidget);
-    await tester.tap(find.text('Проверить'));
-    await tester.pumpAndSettle();
-    expect(gw.opResolved, isTrue);
-
-    // Create a multi-day event with distinct Start Date and End Date.
-    await tester.tap(find.text('Новое событие'));
-    await tester.pumpAndSettle();
-    await tester.enterText(
-      find.widgetWithText(TextField, 'Название'),
-      'Конференция 3 дня',
-    );
-    await tester.enterText(
-      find.widgetWithText(TextField, 'Дата начала'),
-      '2026-12-25',
-    );
-    await tester.enterText(
-      find.widgetWithText(TextField, 'Дата окончания'),
-      '2026-12-27',
-    );
-    await tester.tap(find.widgetWithText(FilledButton, 'Сохранить'));
-    await tester.pumpAndSettle();
-
-    expect(find.text('Конференция 3 дня'), findsOneWidget);
-    expect(find.text('2026-12-25 → 2026-12-27'), findsOneWidget);
+  test('message ID takes precedence over colliding source UID', () {
+    final gateway = _V053Gateway();
+    final messages = [
+      for (final id in [51, 52, 53])
+        Email.fromJson({
+          ...gateway.page1Emails.first,
+          'id': id,
+          'uid': 7,
+          'source_uid': 7,
+          'account_id': id % 2,
+          'uidvalidity': id,
+        }),
+    ];
+    expect(messages.map((m) => m.uid), [51, 52, 53]);
   });
+
+  testWidgets(
+    'server pagination, server counts, deduplication, attachments, auth & reconcile UI',
+    (tester) async {
+      final gw = _V053Gateway();
+      await tester.pumpWidget(
+        SecretaryApp(
+          api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Server counts show on category chips and "Загрузить ещё" appears for cursor pagination.
+      expect(find.text('Ждут решения (2)'), findsOneWidget);
+      expect(find.text('Договор с вложениями'), findsOneWidget);
+      expect(find.text('Загрузить ещё'), findsOneWidget);
+
+      // Load page 2 -> deduplicates overlapping UID 201 and appends UID 202.
+      await tester.tap(find.text('Загрузить ещё'));
+      await tester.pumpAndSettle();
+      expect(find.text('Договор с вложениями'), findsOneWidget);
+      expect(find.text('Письмо со второй страницы'), findsOneWidget);
+
+      // Open email 201 -> verify Sent check, attachments (safe + blocked), trusted auth header, and calendar unknown reconcile!
+      await tester.tap(find.text('Договор с вложениями'));
+      await tester.pumpAndSettle();
+
+      final list = find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+
+      // Trigger Sent folder check (no auto-resend).
+      await tester.scrollUntilVisible(
+        find.text('Проверить «Отправленные»'),
+        250,
+        scrollable: list,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Проверить «Отправленные»'));
+      await tester.pumpAndSettle();
+      expect(gw.sentChecks, 1);
+      expect(find.textContaining('UID 77'), findsOneWidget);
+
+      // Verify calendar_status='unknown' against Calendar MCP.
+      await tester.scrollUntilVisible(
+        find.text('Проверить в календаре'),
+        250,
+        scrollable: list,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Проверить в календаре'));
+      await tester.pumpAndSettle();
+      expect(gw.calendarResolved, isTrue);
+
+      // Scroll to attachments & trusted auth header card.
+      await tester.scrollUntilVisible(
+        find.text('Вложения (2)'),
+        250,
+        scrollable: list,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Вложения (2)'), findsOneWidget);
+      expect(find.text('contract.pdf'), findsOneWidget);
+      expect(find.text('macro.exe'), findsOneWidget);
+      expect(find.text('Заблокировано'), findsOneWidget);
+      expect(find.byTooltip('Скачать вложение'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.textContaining('SPF: pass'),
+        250,
+        scrollable: list,
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('mx.yandex.ru'), findsOneWidget);
+      expect(find.textContaining('SPF: pass'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'calendar screen creates multi-day event and reconciles unknown calendar op',
+    (tester) async {
+      final gw = _V053Gateway();
+      await tester.pumpWidget(
+        SecretaryApp(
+          api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byIcon(Icons.calendar_month_outlined));
+      await tester.pumpAndSettle();
+
+      // Unknown standalone calendar op banner appears and reconciles.
+      expect(
+        find.textContaining('Неподтверждённые операции календаря'),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Проверить'));
+      await tester.pumpAndSettle();
+      expect(gw.opResolved, isTrue);
+
+      // Create a multi-day event with distinct Start Date and End Date.
+      await tester.tap(find.text('Новое событие'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Название'),
+        'Конференция 3 дня',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Дата начала'),
+        '2026-12-25',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Дата окончания'),
+        '2026-12-27',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, 'Сохранить'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Конференция 3 дня'), findsOneWidget);
+      expect(find.text('2026-12-25 → 2026-12-27'), findsOneWidget);
+    },
+  );
 }

@@ -528,7 +528,7 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
     text: widget.existing?.sentFolder ?? '',
   );
   late final _backfillDays = TextEditingController(
-    text: (widget.existing?.initialBackfillDays ?? 14).toString(),
+    text: (widget.existing?.initialBackfillDays ?? 30).toString(),
   );
   late final _trustedAuthHosts = TextEditingController(
     text: widget.existing?.trustedAuthHosts ?? '',
@@ -605,8 +605,8 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
           'clear_smtp_password': true,
         'folder': _folder.text.trim().isEmpty ? 'INBOX' : _folder.text.trim(),
         'sync_mode': _syncMode,
-        'initial_backfill_days':
-            (int.tryParse(_backfillDays.text.trim()) ?? 14).clamp(1, 365),
+        'initial_backfill_days': (int.tryParse(_backfillDays.text.trim()) ?? 30)
+            .clamp(1, 365),
         'sent_folder': _sentFolder.text.trim(),
         'trusted_auth_hosts': _trustedAuthHosts.text.trim(),
         'sync_interval_seconds': interval,
@@ -819,9 +819,8 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
                   Expanded(
                     flex: 2,
                     child: DropdownButtonFormField<String>(
-                      initialValue: _syncMode == 'unseen_only'
-                          ? 'unseen_only'
-                          : 'all',
+                      isExpanded: true,
+                      initialValue: _syncMode == 'unseen' ? 'unseen' : 'all',
                       decoration: InputDecoration(
                         labelText: s.t('Режим синхронизации', 'Sync mode'),
                       ),
@@ -833,7 +832,7 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
                           ),
                         ),
                         DropdownMenuItem(
-                          value: 'unseen_only',
+                          value: 'unseen',
                           child: Text(
                             s.t('Только непрочитанные', 'Unseen only'),
                           ),
@@ -875,8 +874,8 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
                       controller: _trustedAuthHosts,
                       decoration: InputDecoration(
                         labelText: s.t(
-                          'Доверенные MX-хосты',
-                          'Trusted auth hosts',
+                          'MX для разбора заголовков',
+                          'MX for header parsing',
                         ),
                         hintText: 'mx.example.com',
                       ),
