@@ -59,7 +59,9 @@ def smoke(project_prefix, with_ollama, web_dir=None):
             states = request(base, "/api/status")[1]
             assert states["agent"] == "ok" and states["calendar"] == "ok", states
             assert states["events"] == "durable", states
-            assert all(states[name] == "blocked" for name in ("imap", "smtp", "gmail", "telegram"))
+            assert all(states[name] == "blocked" for name in ("imap", "smtp", "gmail")), states
+            # The default Compose profile has no configured Telegram adapter.
+            assert states["telegram"] == "disabled", states
             # Test-only input into both volumes from one helper in the same Linux engine.
             fixture = (
                 "import sqlite3; "
