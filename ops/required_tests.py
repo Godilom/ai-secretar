@@ -10,7 +10,7 @@ import unittest
 import zipfile
 import zoneinfo
 
-from manage import ALL_GO_MODULES, ROOT
+from manage import ALL_GO_MODULES, ROOT, run
 
 
 def run_suite(suite):
@@ -42,6 +42,37 @@ def go_suite(module, race):
     check_go(json.loads(line) for line in result.stdout.splitlines())
 
 
+def check_flutter(events):
+    passed = skipped = 0
+    for event in events:
+        if event.get("type") != "testDone" or event.get("hidden"):
+            continue
+        if event.get("skipped"):
+            skipped += 1
+        elif event.get("result") == "success":
+            passed += 1
+    print(f"Flutter: {passed} passed, {skipped} skipped")
+    if not passed or skipped:
+        raise RuntimeError("Missing or skipped mandatory Flutter tests")
+
+
+def flutter_suite(windows_only):
+    app = ROOT / "app"
+    dpapi = Path("test/v051_windows_storage_test.dart")
+    tests = [dpapi] if windows_only else sorted(
+        p.relative_to(app) for p in (app / "test").rglob("*_test.dart") if p != app / dpapi
+    )
+    if not tests:
+        raise RuntimeError("No Flutter test files selected")
+    with tempfile.TemporaryDirectory(dir=app) as directory:
+        report = Path(directory) / "tests.json"
+        run(["flutter", "--no-version-check", "test", "--no-pub",
+             "--file-reporter=json:" + report.relative_to(app).as_posix(),
+             *(p.as_posix() for p in tests)], app)
+        with report.open(encoding="utf8") as stream:
+            check_flutter(json.loads(line) for line in stream if line.strip())
+
+
 def python_suite(name):
     os.chdir(ROOT / name)
     with tempfile.TemporaryDirectory(prefix="aisec-test-zoneinfo-") as tmp:
@@ -65,7 +96,7 @@ def python_suite(name):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=["go", "ops", "agent"])
+    parser.add_argument("suite", choices=["go", "ops", "agent", "flutter", "dpapi"])
     parser.add_argument("component", nargs="?", choices=list(ALL_GO_MODULES.values()))
     parser.add_argument("--race", action="store_true")
     args = parser.parse_args()
@@ -73,5 +104,7 @@ if __name__ == "__main__":
         for module in [args.component] if args.component else ALL_GO_MODULES.values():
             print(module, flush=True)
             go_suite(module, args.race)
+    elif args.suite in {"flutter", "dpapi"}:
+        flutter_suite(args.suite == "dpapi")
     else:
         python_suite(args.suite)

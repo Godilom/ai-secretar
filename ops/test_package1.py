@@ -22,6 +22,8 @@ class RequiredTests(unittest.TestCase):
             self.assertIn(module, next(line for line in workflow.splitlines() if "component: [" in line))
         self.assertIn("required_tests.py ops", workflow)
         self.assertIn("required_tests.py go", workflow)
+        self.assertIn("required_tests.py flutter", workflow)
+        self.assertIn("required_tests.py dpapi", workflow)
 
     def test_skips_and_empty_suites_fail(self):
         import required_tests as checks
@@ -33,6 +35,10 @@ class RequiredTests(unittest.TestCase):
             for events in ([], [{"Action": "pass", "Test": "A"}, {"Action": "skip", "Test": "B"}]):
                 with self.assertRaises(RuntimeError):
                     checks.check_go(events)
+            for events in ([], [{"type": "testDone", "result": "success"},
+                                {"type": "testDone", "skipped": True}]):
+                with self.assertRaises(RuntimeError):
+                    checks.check_flutter(events)
 
 
 class RecoveryTests(unittest.TestCase):
