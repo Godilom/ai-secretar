@@ -2,7 +2,48 @@
 
 28.12.2026 · Windows · ветка `feature/v0.6.1-package-1` от `review/v0.6.0` на `edf7dd9b809552814e11ee37838602a8a9e2a231`.
 
-**Результат.** Локальные функциональные критерии A08 и A09 проверены на синтетике. В обязательном наборе 204 теста, пропусков нет. Приёмка CI остаётся открытой до выполнения Linux race и удалённого workflow. Пакет 2 не начат. Это отчёт по рабочему дереву, не релизный тег.
+**ACCEPTED — пакет 1, A08 и A09.** На коммите 67f13cd прошли шесть заданий GitHub Actions, 245 тестов без пропусков и дополнительный прогон всех 161 Go-тестов с Linux Race Detector. Подробности и прямые ссылки на логи приведены ниже. Статус относится к проверенному составу пакета 1. Пакет 2 не начат.
+
+## Удалённая приёмка
+
+GitHub Actions в публичном репозитории `daniyalvaleev-png/ai-secretary`. Проверка запускалась событием push для конкретного SHA. Использованы журналы шагов и их статусы. Все номера запусков ниже относятся к одной ветке.
+
+| Запуск | Результат и решение |
+|---|---|
+| [6565695 · 52174827559](https://github.com/daniyalvaleev-png/ai-secretary/actions/runs/52174827559) | FAILURE. Все три модуля прошли обычные тесты, Race Detector и аудит. Устаревшее ожидание в ops/compose_smoke.py:62 требовало blocked для ненастроенного адаптера. Core по контракту возвращает disabled. |
+| [5382c0c · 52175523421](https://github.com/daniyalvaleev-png/ai-secretary/actions/runs/52175523421) | SUCCESS, 5 заданий. Исправлена только проверка статуса в smoke. Для IMAP, SMTP и Gmail сохранено строгое blocked. В журнале Flutter 40 прошли, 1 пропущен по платформе. Такой результат не принят как окончательный. |
+| [67f13cd · 52176419664](https://github.com/daniyalvaleev-png/ai-secretary/actions/runs/52176419664) | SUCCESS, 6 заданий. Тест DPAPI перенесён на Windows, остальные Flutter-тесты выполняются на Linux. Строгая проверка JSON-отчёта отклоняет пустой набор и пропуски. |
+
+### Проверенный состав на 67f13cd6548217063d6da78288de16fac83fd757
+
+| Задание | Результат |
+|---|---|
+| [Core](https://github.com/daniyalvaleev-png/ai-secretary/actions/runs/52176419664/job/161343403741) | 139 обычных и 139 с -race, 0 пропусков. vet, build и govulncheck успешны |
+| [Calendar MCP](https://github.com/daniyalvaleev-png/ai-secretary/actions/runs/52176419664/job/161343403784) | 18 обычных и 18 с -race, 0 пропусков. vet, build и govulncheck успешны |
+| [Telegram Adapter](https://github.com/daniyalvaleev-png/ai-secretary/actions/runs/52176419664/job/161343403841) | 4 обычных и 4 с -race, 0 пропусков. vet, build и govulncheck успешны |
+| [Python](https://github.com/daniyalvaleev-png/ai-secretary/actions/runs/52176419664/job/161343403866) | Установка с --require-hashes, pip check, compileall. Ops 12/12, включая 5 обязательных тестов защищённого резервирования, Agent 31/31. pip-audit 2.10.0 не обнаружил известных уязвимостей |
+| [Flutter и Compose](https://github.com/daniyalvaleev-png/ai-secretary/actions/runs/52176419664/job/161343403683) | Установка по lock-файлу, analyze без замечаний, 40/40, Web собран. Compose smoke подтвердил готовность, сессию, два тома после перезапуска и онлайн-снимки. Защищённое восстановление проверяется отдельно в Ops |
+| [Windows DPAPI](https://github.com/daniyalvaleev-png/ai-secretary/actions/runs/52176419664/job/161343403444) | Windows Server 2022, 1/1. Запись, отсутствие открытого маркера, восстановление и удаление тестового значения |
+
+Итого 245 верхнеуровневых тестов без повторного учёта 161 запуска под Linux Race Detector. Данные сканеров относятся к моменту запуска и охвату инструментов. govulncheck v1.11.0 заменил v1.1.4 после проверки [предыдущего сбоя анализатора](https://github.com/daniyalvaleev-png/ai-secretary/actions/runs/51660328859) на Go 1.27.5. Проверка зависимостей осталась обязательной. В логах Flutter сохраняются предупреждения LateInitializationError от плагина уведомлений. Доставка системных уведомлений за пределами приёмки пакета.
+
+### Как проверялся Git и CI
+
+Исходный коммит включает 14 файлов. По результатам первого запуска добавлена корректировка одного файла smoke. Итого 15 файлов относительно edf7dd9. Перед публикацией проверены состав индекса, diff, пути и признаки ключей, токенов и паролей, включая ранее не опубликованные коммиты основания. Совпадения в истории относятся к документации и тестовым примерам. Рабочие базы, материалы .local и документы предшествующего аудита в коммиты не включались. Независимый парсер PyYAML локально отсутствовал. GitHub принял YAML и выполнил workflow. Для проверки использовались команды ниже, с подстановкой SHA и номеров из таблиц.
+
+```powershell
+git status -sb
+git diff --cached --stat
+git diff --cached --check
+git diff --stat edf7dd9..HEAD
+git push origin HEAD:refs/heads/feature/v0.6.1-package-1
+gh run list -b feature/v0.6.1-package-1 --json status,conclusion,databaseId,headSha
+gh run watch $runId --interval 20 --exit-status
+gh run view $runId --json jobs,status,conclusion
+gh api "repos/{owner}/{repo}/actions/jobs/$jobId/logs" --allow-escape-sequences
+```
+
+Runner выполняет `python3 ops/required_tests.py go <модуль>` и ту же команду с `--race`, затем `go vet ./...`, `go build -trimpath .` и `go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...`. Для Python и Flutter используются подкоманды `ops`, `agent`, `flutter` и `dpapi`. Точные окружения и порядок заданы в [workflow](../.github/workflows/checks.yml). Android APK настроен только для workflow_dispatch, к обязательному набору push не относится. Пакет 2, публичное развёртывание, отправка почты и работа реального бота не входили в приёмку.
 
 ## Изменения
 
@@ -94,8 +135,8 @@ $d = '.local/pkg061'
 - Схемы Core 12, Calendar 2, Telegram 1. Совпали полные SQL-дампы, версии и количества строк по 31 + 4 + 7 таблицам, включая по одному пользователю, событию и привязке. integrity_check успешен, foreign_key_check пуст. Совпали хеши исходных трёх SQLite, конфига и keyring до и после, а также keyring копии.
 - При прямом запуске восстановленного адаптера с фиктивными полномочиями и локальным TCP-приёмником на месте Core и Bot API получен отказ offline recovery, соединений 0. Восстановление не запускает сервисы. Внешние провайдеры не вызывались в сценариях восстановления. Системный захват всего трафика машины не проводился.
 
-## Границы проверки
+## Границы локальной проверки
 
-На Windows `go test -race -count=1 ./...` в изолированном go-gateway остановлен до тестов, cgo выключен и нет MinGW GCC. Docker Desktop недоступен, Linux race локально не подтверждён. GitHub Actions, сканеры CVE, Flutter, Compose и полный verify-durable не запускались в этом пакете. Защищённый архив ограничен 128 МиБ. Межфайловая согласованность требует остановки всех писателей, включая вручную запущенные процессы. Проверка места имитировала отказ без заполнения пользовательского диска.
+На Windows `go test -race -count=1 ./...` в изолированном go-gateway остановлен до тестов, cgo выключен и нет MinGW GCC. Docker Desktop недоступен, Linux race локально не подтверждён. Позже Linux race, сканеры зависимостей, Flutter и Compose выполнены в GitHub Actions. Полный verify-durable --full локально не запускался. Защищённый архив ограничен 128 МиБ. Межфайловая согласованность требует остановки всех писателей, включая вручную запущенные процессы. Проверка места имитировала отказ без заполнения пользовательского диска.
 
 Рабочий профиль не использовался для запуска тестов, резервирования или восстановления. До начала уже работали Core, Calendar и Telegram из .local/default. Их не останавливали и не заменяли. Сравнение контрольных сумм показало изменения рабочих SQLite и WAL Core и Telegram в течение работы служб. Побайтовое равенство этих активных файлов подтвердить нельзя. Проверенные конфиг и файлы Calendar остались без изменений. Файлы предшествующего аудита ARCHITECTURE_TARGET.md, AUDIT_V0.6.1.md, REFACTOR_PLAN.md и AUDIT_INVENTORY.txt остались в исходном состоянии. Нет оснований включать их в изменения пакета.
