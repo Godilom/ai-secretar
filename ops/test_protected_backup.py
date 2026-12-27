@@ -1,4 +1,3 @@
-import importlib.util
 from contextlib import closing
 import json
 import os
@@ -15,7 +14,6 @@ import unittest
 import urllib.request
 from unittest import mock
 
-@unittest.skipUnless(importlib.util.find_spec("cryptography"), "run in pinned Agent venv")
 class ProtectedBackupTests(unittest.TestCase):
     def test_attachment_growth_preserves_prior_backup(self):
         from protected_backup import backup, restore
@@ -240,6 +238,10 @@ class ProtectedBackupTests(unittest.TestCase):
             restored_conf = settings(restored / "instance.env")
             boot_env = dict(os.environ)
             boot_env.update(restored_conf)
+            # Even a direct binary launch with stale shell overrides must stay offline.
+            boot_env.update(MAIL_SYNC_ENABLED="1", MAIL_SEND_ENABLED="1",
+                            AGENT_URL="http://127.0.0.1:1", OLLAMA_URL="http://127.0.0.1:1",
+                            CALENDAR_URL="", TELEGRAM_ADAPTER_URL="")
             boot_env["API_ADDR"] = f"127.0.0.1:{port}"
             proc = subprocess.Popen([str(core_bin)], cwd=restored / "core", env=boot_env,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -268,6 +270,9 @@ class ProtectedBackupTests(unittest.TestCase):
                     me = json.loads(r.read())
                 self.assertEqual(me["instance_id"], orig_instance_id)
                 self.assertEqual(me["login"], LOGIN)
+                with urllib.request.urlopen(origin + "/api/status", timeout=5, context=ctx) as r:
+                    states = json.load(r)
+                self.assertEqual((states["imap"], states["smtp"]), ("blocked", "blocked"))
             finally:
                 proc.terminate()
                 proc.communicate(timeout=10)

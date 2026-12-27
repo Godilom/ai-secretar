@@ -6,23 +6,30 @@ jobs:
   go:
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
-        component: [go-gateway, calendar-mcp]
+        component: [go-gateway, calendar-mcp, telegram-adapter]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.5'
           cache-dependency-path: ${{ matrix.component }}/go.sum
-      - working-directory: ${{ matrix.component }}
+      - name: Go tests
+        run: python3 ops/required_tests.py go "${{ matrix.component }}"
+      - name: Linux Race Detector
+        if: ${{ !cancelled() }}
+        run: python3 ops/required_tests.py go "${{ matrix.component }}" --race
+      - name: Go vet and build
+        if: ${{ !cancelled() }}
+        working-directory: ${{ matrix.component }}
         run: |
-          go test -count=1 ./...
-          go test -race -timeout=30m -count=1 ./...
           go vet ./...
           go build -trimpath .
       - name: Go vulnerability scan
+        if: ${{ !cancelled() }}
         working-directory: ${{ matrix.component }}
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
   python:
     runs-on: ubuntu-24.04
     steps:
@@ -30,15 +37,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13.0'
-      - run: |
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: |
+            go-gateway/go.sum
+            calendar-mcp/go.sum
+      - name: Install and check locked dependencies
+        id: deps
+        run: |
           python -m venv /tmp/secretary-agent
           /tmp/secretary-agent/bin/pip install --require-hashes -r agent/requirements.lock.txt
           /tmp/secretary-agent/bin/pip check
           /tmp/secretary-agent/bin/python -m compileall -q agent ops
-          /tmp/secretary-agent/bin/python -m unittest discover -s ops -v
-          cd agent
-          /tmp/secretary-agent/bin/python -m unittest discover -v
+      - name: Ops and protected recovery
+        run: /tmp/secretary-agent/bin/python ops/required_tests.py ops
+      - name: Python Agent
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: /tmp/secretary-agent/bin/python ops/required_tests.py agent
       - name: Python vulnerability scan
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         run: |
           python -m pip install 'pip-audit==2.10.0'
           pip-audit --path /tmp/secretary-agent/lib/python3.13/site-packages

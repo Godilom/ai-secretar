@@ -72,7 +72,7 @@ def save_new(path, data):
 
 def _rewrite_restored_env(raw_bytes, destination, restored_names):
     """Rewrite absolute config paths in restored instance.env to point to restored files."""
-    text = raw_bytes.decode("utf8")
+    text = raw_bytes.decode("utf-8-sig")
     lines = []
     for line in text.splitlines(keepends=True):
         stripped = line.strip()
@@ -81,6 +81,9 @@ def _rewrite_restored_env(raw_bytes, destination, restored_names):
             continue
         key, _, rest = line.partition("=")
         k = key.strip()
+        # Never activate restored provider credentials, including duplicate env keys.
+        if k.upper().startswith("TELEGRAM_") or k.upper() in {"MAIL_SYNC_ENABLED", "MAIL_SEND_ENABLED"}:
+            continue
         rel = ENV_PATH_MAP.get(k)
         if rel and rel in restored_names:
             newline = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
@@ -88,12 +91,12 @@ def _rewrite_restored_env(raw_bytes, destination, restored_names):
             lines.append(f"{k}={resolved}{newline}")
         else:
             lines.append(line)
-    return "".join(lines).encode("utf8")
+    return ("".join(lines).rstrip("\r\n") + "\nMAIL_SYNC_ENABLED=0\nMAIL_SEND_ENABLED=0\n").encode("utf8")
 
 
 def backup(instance, config, keyfile, output, keyring=None):
     if (instance / "supervisor.pid").exists():
-        raise ValueError("Stop Core and Calendar before backup")
+        raise ValueError("Stop all instance services before backup")
     if output.exists():
         raise FileExistsError("Backup destination already exists")
     from manage import settings
@@ -140,7 +143,7 @@ def backup(instance, config, keyfile, output, keyring=None):
         raise ValueError("Backup exceeds bounded archive size")
     require_space(output.parent, MAX_BYTES * 3)
     with acquire_db_lock(core_db):
-        with tempfile.TemporaryDirectory(prefix="aisec-protected-") as temporary:
+        with tempfile.TemporaryDirectory(prefix=".aisec-protected-", dir=output.parent) as temporary:
             root = Path(temporary)
             protect(root, directory=True)
             snapshot = root / "snapshot"
@@ -170,6 +173,8 @@ def backup(instance, config, keyfile, output, keyring=None):
 
 
 def restore(source, keyfile, destination):
+    if os.path.lexists(destination):
+        raise FileExistsError("Restore destination already exists")
     destination = Path(destination).resolve()
     if destination.exists():
         raise FileExistsError("Restore destination already exists")
@@ -208,7 +213,7 @@ def restore(source, keyfile, destination):
 
     staging = destination.parent / f".aisec-restore-staging-{secrets.token_hex(8)}"
     try:
-        with tempfile.TemporaryDirectory(prefix="aisec-restore-") as temporary:
+        with tempfile.TemporaryDirectory(prefix=".aisec-restore-", dir=destination.parent) as temporary:
             root = Path(temporary)
             protect(root, directory=True)
             for name, raw in extracted.items():
@@ -236,6 +241,11 @@ def restore(source, keyfile, destination):
                 )
                 save_new(target, content)
             protect(staging / "manifest.json")
+            # Publish only after both native binaries have their local offline guard.
+            for label in ("core", "telegram"):
+                folder = staging / label
+                folder.mkdir(mode=0o700, exist_ok=True)
+                save_new(folder / "restore.offline", b"Offline recovery. Reconcile pending operations before activation.\n")
         if destination.exists():
             raise FileExistsError("Restore destination already exists")
         os.rename(staging, destination)

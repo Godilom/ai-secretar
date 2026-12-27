@@ -233,7 +233,6 @@ def verify(full=False):
     check("migration + backup restore", verify_migrations_and_backup_restore)
     check("forced Core crash + recovery", verify_core_crash)
     check("dependency audits", verify_vulnerabilities)
-    check("protected backup",lambda:run([str(venv_python()),"-m","unittest","discover","-s","ops","-p","test_protected_backup.py","-v"]))
     if full:
         from file_security import require_space
         require_space(ROOT,5*1024**3)

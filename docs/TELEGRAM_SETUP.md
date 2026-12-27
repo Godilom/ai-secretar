@@ -103,10 +103,11 @@
 4. **Запустите прокси снова** — polling Telegram автоматически восстановится без перезапуска Core.
 5. Для демонстрации резервного копирования с привязками Telegram выполните:
    ```powershell
+   # Задайте пути к отдельному ключу и новому файлу архива по инструкции ниже.
    ./secretary.ps1 stop
-   ./secretary.ps1 backup
+   ./secretary.ps1 --config .local/default/instance.env backup $archive --key-file $backupKey
    ```
-   В каталоге снимка будут `core/secretary.db`, `calendar/calendar.db`, `telegram/telegram.db` и `manifest.json` с SHA-256.
+   Укажите конфигурацию именно остановленного профиля. Архив включает БД Core, Calendar и существующую Telegram SQLite, манифест, конфигурацию и настроенные ключи. [Создание ключа и восстановление](KEY_MANAGEMENT.md#зашифрованная-копия). Восстановление не запускает бота. Для проверки оставьте маркеры `restore.offline` на месте.
 
 
 ## Если стенд уже подготовлен

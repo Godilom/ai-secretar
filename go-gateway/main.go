@@ -123,6 +123,13 @@ func main() {
 }
 
 func run() error {
+	// A restored queue may contain real operations. Do not claim or dispatch them,
+	// even when the binary is started directly with inherited provider flags.
+	_, markerErr := os.Lstat("restore.offline")
+	if markerErr != nil && !os.IsNotExist(markerErr) {
+		return markerErr
+	}
+	offlineRestore := markerErr == nil
 	cfg := loadConfig()
 	addr := getenvDefault("API_ADDR", "127.0.0.1:8080")
 	if err := validateServiceConfig(cfg, addr); err != nil {
@@ -187,7 +194,7 @@ func run() error {
 	}
 	// Legacy transports operate on global UID state or credentials. No runtime flag can start them.
 	// Scoped multi-account external transports remain off by default until explicitly opted in.
-	if os.Getenv("MAIL_SYNC_ENABLED") == "1" {
+	if !offlineRestore && os.Getenv("MAIL_SYNC_ENABLED") == "1" {
 		dialer := newSafeMailDialer(10 * time.Second)
 		app.SyncService = newMailSyncService(db, secrets, realIMAPFetcher{dialer: dialer}, app.Analyzer)
 		app.SyncService.durable = true
@@ -195,7 +202,7 @@ func run() error {
 		state.set("imap", "enabled")
 
 	}
-	if os.Getenv("MAIL_SEND_ENABLED") == "1" {
+	if !offlineRestore && os.Getenv("MAIL_SEND_ENABLED") == "1" {
 		dialer := newSafeMailDialer(10 * time.Second)
 		router := newAccountSenderRouter(db, secrets, map[string]AccountMailTransport{
 			"imap": realSMTPTransport{dialer: dialer},
@@ -207,7 +214,11 @@ func run() error {
 		state.set("smtp", "enabled")
 	}
 
-	app.startDurableWorkers(ctx)
+	if !offlineRestore {
+		app.startDurableWorkers(ctx)
+	} else {
+		log.Print("Offline recovery: mail transports and durable workers disabled")
+	}
 	srv := &http.Server{Handler: operationalHandler(app, state, cfg), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
 	serveErr := make(chan error, 1)

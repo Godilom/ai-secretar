@@ -16,7 +16,6 @@ import time
 import urllib.error
 import urllib.request
 
-from snapshot import transfer
 
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
@@ -50,8 +49,20 @@ def settings(file):
     return result
 
 
+def require_restore_config(args):
+    if os.path.lexists(args.instance / "core/restore.offline"):
+        if args.config.resolve() != (args.instance / "instance.env").resolve():
+            raise ValueError("Offline restore requires --config <restored>/instance.env")
+        return True
+    return False
+
+
 def instance_env(args, stopped):
+    offline = require_restore_config(args)
     conf = settings(args.config)
+    if offline:
+        conf = {k: v for k, v in conf.items() if not k.upper().startswith("TELEGRAM_")}
+        conf.update(MAIL_SYNC_ENABLED="0", MAIL_SEND_ENABLED="0")
     for key in ("OWNER_LOGIN", "AGENT_API_KEY", "CALENDAR_API_KEY"):
         if not conf.get(key):
             raise ValueError(f"{key} is required in the local configuration")
@@ -317,15 +328,19 @@ def reachable(args, route):
         return False
 
 
+def required_python_tests():
+    run([str(venv_python()), "-m", "pip", "check"])
+    for suite in ("ops", "agent"):
+        run([str(venv_python()), "ops/required_tests.py", suite])
+
+
 def test(args):
     for module in ALL_GO_MODULES.values():
-        run(["go", "test", "-count=1", "./..."], ROOT / module)
+        run([str(venv_python()), "ops/required_tests.py", "go", module])
         run(["go", "vet", "./..."], ROOT / module)
         if args.race:
-            run(["go", "test", "-race", "-timeout=30m", "-count=1", "./..."], ROOT / module)
-    run([str(venv_python()), "-m", "pip", "check"])
-    run([str(venv_python()), "-m", "unittest", "discover", "-v"], ROOT / "agent")
-    run([sys.executable, "-m", "unittest", "discover", "-s", "ops", "-v"])
+            run([str(venv_python()), "ops/required_tests.py", "go", module, "--race"])
+    required_python_tests()
     flutter_packages()
     run(["flutter", "--no-version-check", "analyze", "--no-pub"], ROOT / "app")
     run(["flutter", "--no-version-check", "test", "--no-pub"], ROOT / "app")
@@ -353,12 +368,16 @@ def main():
     commands.add_parser("init").add_argument("owner")
     backup = commands.add_parser("backup")
     backup.add_argument("destination", type=Path, nargs="?")
-    backup.add_argument("--legacy", action="store_true")
-    commands.add_parser("restore").add_argument("snapshot", type=Path)
+    backup.add_argument("--key-file", type=Path, required=True)
+    restore = commands.add_parser("restore")
+    restore.add_argument("snapshot", type=Path)
+    restore.add_argument("--key-file", type=Path, required=True)
     args = parser.parse_args()
     for field in ("config", "instance", "web_dir"):
         setattr(args, field, getattr(args, field).resolve())
     action = args.action
+    if action in {"start", "supervise", "rotate-credentials", "backup"}:
+        require_restore_config(args)
     if action == "init":
         import re
         if not re.fullmatch(r"[a-z0-9_.-]{3,32}", args.owner):
@@ -440,21 +459,26 @@ def main():
             print(path.name)
             with path.open(encoding="utf8", errors="replace") as stream:
                 print("".join(deque(stream, maxlen=max(0, args.tail))), end="")
-    elif action == "backup":
-        core, calendar = (ROOT / "go-gateway", ROOT / "calendar-mcp") if args.legacy else (
-            args.instance / "core", args.instance / "calendar")
-        destination = args.destination
-        if destination is None:
-            backup_root = Path(os.environ.get("LOCALAPPDATA", str(ROOT / ".local"))) / "AISecretaryBackups"
-            backup_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            destination = backup_root / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        tg_db = None if args.legacy else (args.instance / "telegram/telegram.db")
-        transfer("backup", core / "secretary.db", calendar / "calendar.db", destination, telegram=tg_db if tg_db and tg_db.is_file() else None)
-        print(destination.resolve())
-    elif action == "restore":
-        tg_snap = args.snapshot / "telegram/telegram.db"
-        transfer("restore", args.snapshot / "core/secretary.db",
-                 args.snapshot / "calendar/calendar.db", args.instance, telegram=tg_snap if tg_snap.is_file() else None)
+    elif action in {"backup", "restore"}:
+        # The system launcher need not have cryptography installed.
+        command = [str(venv_python()), str(ROOT / "ops/protected_backup.py"), action,
+                   "--key-file", str(args.key_file.absolute())]
+        if action == "backup":
+            destination = args.destination
+            if destination is None:
+                root = Path(os.environ.get("LOCALAPPDATA", str(ROOT / ".local"))) / "AISecretaryBackups"
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                destination = root / datetime.now().strftime("%Y%m%d-%H%M%S-%f.aisec-backup")
+            command.extend(["--instance", str(args.instance), "--config", str(args.config),
+                            "--output", str(destination.absolute())])
+            ring = settings(args.config).get("MAIL_KEYRING_FILE")
+            if ring:
+                command.extend(["--keyring", ring])
+        else:
+            destination = args.instance
+            command.extend(["--source", str(args.snapshot.absolute()), "--destination", str(destination)])
+        run(command)
+        print(destination.absolute())
     elif action == "test":
         test(args)
     elif action == "verify-durable":

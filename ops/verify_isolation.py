@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from manage import ROOT, flutter_packages, run, venv_python
+from manage import ALL_GO_MODULES, required_python_tests, ROOT, flutter_packages, run, venv_python
 from snapshot import transfer
 
 
@@ -218,14 +218,12 @@ def verify_docker_network_isolation() -> None:
 
 def verify_all(with_race: bool, with_docker: bool, with_smoke: bool, with_ollama: bool) -> None:
     print("[v0.3.5] Running Go tests & go vet...")
-    for module in ("go-gateway", "calendar-mcp"):
-        run(["go", "test", "-count=1", "./..."], ROOT / module)
+    for module in ALL_GO_MODULES.values():
+        run([str(venv_python()), "ops/required_tests.py", "go", module])
         run(["go", "vet", "./..."], ROOT / module)
 
     print("[v0.3.5] Running Python pip check & unittest suites...")
-    run([str(venv_python()), "-m", "pip", "check"])
-    run([str(venv_python()), "-m", "unittest", "discover", "-v"], ROOT / "agent")
-    run([sys.executable, "-m", "unittest", "discover", "-s", "ops", "-v"])
+    required_python_tests()
 
     print("[v0.3.5] Running Flutter analyze & widget tests...")
     flutter_packages()
@@ -237,7 +235,7 @@ def verify_all(with_race: bool, with_docker: bool, with_smoke: bool, with_ollama
     if with_race:
         print("[v0.3.5] Running Go race detector (Linux container if Windows host)...")
         if os.name == "nt":
-            for module in ("calendar-mcp", "go-gateway"):
+            for module in ALL_GO_MODULES.values():
                 run([
                     "docker", "run", "--rm",
                     "-v", f"{ROOT.as_posix()}:/src",
@@ -246,7 +244,7 @@ def verify_all(with_race: bool, with_docker: bool, with_smoke: bool, with_ollama
                     "go", "test", "-race", "-count=1", "./...",
                 ])
         else:
-            for module in ("calendar-mcp", "go-gateway"):
+            for module in ALL_GO_MODULES.values():
                 run(["go", "test", "-race", "-count=1", "./..."], ROOT / module)
 
     if with_docker:

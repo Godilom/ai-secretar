@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -44,6 +45,9 @@ func loadAdapterConfig() (AdapterConfig, error) {
 	dbPath := strings.TrimSpace(os.Getenv("TELEGRAM_DB"))
 	if dbPath == "" {
 		dbPath = "telegram.db"
+	}
+	if _, err := os.Lstat(filepath.Join(filepath.Dir(dbPath), "restore.offline")); !os.IsNotExist(err) {
+		return AdapterConfig{}, errors.New("offline recovery: Telegram polling blocked")
 	}
 	coreURL := strings.TrimSpace(os.Getenv("CORE_URL"))
 	if coreURL == "" {
