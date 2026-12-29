@@ -17,17 +17,6 @@ abstract final class AppBreakpoints {
 
   /// Threshold below which side-by-side form/action rows stack vertically.
   static const double formStack = 460;
-
-  static bool isCompact(BuildContext context) =>
-      MediaQuery.sizeOf(context).width < compact;
-
-  static bool isTabletRail(BuildContext context) {
-    final w = MediaQuery.sizeOf(context).width;
-    return w >= medium && w < expanded;
-  }
-
-  static bool isDesktopRail(BuildContext context) =>
-      MediaQuery.sizeOf(context).width >= expanded;
 }
 
 abstract final class AppSpacing {

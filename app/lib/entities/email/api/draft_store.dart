@@ -124,15 +124,4 @@ class DraftStore {
     final vault = ClientStorage.drafts;
     await _serialize(() => vault.delete(key: _key(baseUrl, login, uid)));
   }
-
-  static Future<void> clearForUser(String baseUrl, String login) async {
-    if (login.isEmpty) return;
-    final vault = ClientStorage.drafts;
-    final prefix = 'local_draft|$baseUrl|$login|';
-    if (_pending != null) await _pending;
-    final all = await vault.readAll();
-    for (final k in all.keys.where((k) => k.startsWith(prefix)).toList()) {
-      await vault.delete(key: k);
-    }
-  }
 }
