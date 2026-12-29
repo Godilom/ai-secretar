@@ -53,7 +53,6 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get --enforce-lockfile
-      - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37"'
       - run: flutter build apk --release --no-pub --target-platform android-arm,android-arm64
       - uses: actions/upload-artifact@v4
         with:
