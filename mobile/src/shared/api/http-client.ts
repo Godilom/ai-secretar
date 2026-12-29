@@ -21,7 +21,7 @@ export class HttpClient {
   private readonly connection: ServerConnection;
   private readonly fetchFn: FetchFn;
 
-  constructor(connection: ServerConnection, fetchFn: FetchFn = (url, init) => fetch(url, init)) {
+  constructor(connection: ServerConnection, fetchFn: FetchFn) {
     this.connection = connection;
     this.fetchFn = fetchFn;
   }

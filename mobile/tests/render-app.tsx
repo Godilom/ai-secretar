@@ -3,11 +3,11 @@ import { AppState, type AppStateStatus } from 'react-native';
 
 import { App } from '@/app/app';
 import { createDependencies } from '@/app/composition/create-dependencies';
+import { emulatorFetch } from '@/app/demo/demo-fetch';
+import { GatewayEmulator } from '@/app/demo/gateway-emulator';
 import type { FetchFn } from '@/shared/api';
 import type { Notifier, SystemNotification } from '@/shared/lib/notifier';
 import type { KeyValueStorage } from '@/shared/lib/storage';
-
-import { GatewayEmulator } from '../tools/gateway-emulator';
 
 /** Телефон: хранилище, сеть и уведомления, которыми управляет тест */
 export class TestPhone {
@@ -60,30 +60,10 @@ export class TestPhone {
     },
   };
 
-  readonly fetchFn: FetchFn = async (url, init) => {
+  readonly fetchFn: FetchFn = (url, init) => {
     this.urls.push(url);
-    if (!this.isOnline) throw new TypeError('Network request failed');
-    const { origin } = new URL(url);
-    const headers = init.headers as Record<string, string>;
-    const aborted = new Promise<never>((_resolve, reject) => {
-      init.signal?.addEventListener('abort', () => {
-        reject(new Error('Aborted'));
-      });
-    });
-    const { status, body } = await Promise.race([
-      aborted,
-      this.gateway.handle({
-        method: init.method ?? 'GET',
-        path: url.slice(origin.length),
-        token: headers.Authorization?.replace('Bearer ', '') ?? null,
-        body: typeof init.body === 'string' ? init.body : '',
-      }),
-    ]);
-    return {
-      ok: status < 400,
-      status,
-      text: () => Promise.resolve(body === undefined ? '' : JSON.stringify(body)),
-    } as Response;
+    if (!this.isOnline) return Promise.reject(new TypeError('Network request failed'));
+    return emulatorFetch(this.gateway)(url, init);
   };
 }
 

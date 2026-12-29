@@ -1,6 +1,6 @@
 /**
  * Имитация Go-шлюза в памяти: те же адреса, коды, тексты ошибок и смены статусов.
- * На ней работают тесты (tests/) и сервер для разработки без почты и модели (npm run mock).
+ * На ней работают демо-режим приложения, тесты (tests/) и сервер для разработки (npm run mock).
  *
  * Источник правды — go-gateway: api.go, api_actions.go, actions.go, auth.go, events.go.
  * Поменялся контракт там — поменяй и здесь.
@@ -86,6 +86,8 @@ export class GatewayEmulator {
   /** Сколько «думает» агент и отправляется письмо */
   workMs = 1_500;
   agentFails = false;
+  /** Демо: любая сохранённая сессия действительна */
+  acceptsAnyToken = false;
   mailerFails = false;
   calendarFails = false;
 
@@ -164,7 +166,7 @@ export class GatewayEmulator {
 
     if (route === 'GET /api/health') return { status: 200, body: { status: 'ok' } };
     if (route === 'POST /api/login') return this.login(body);
-    if (token === null || !this.tokens.has(token)) {
+    if (token === null || !(this.acceptsAnyToken || this.tokens.has(token))) {
       return fail(401, 'нужно войти: POST /api/login');
     }
 

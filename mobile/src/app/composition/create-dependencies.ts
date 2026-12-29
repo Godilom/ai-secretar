@@ -7,6 +7,8 @@ import { DEFAULT_SERVER_URL } from '@/shared/config';
 import { createNotifier, type Notifier } from '@/shared/lib/notifier';
 import { secureStorage, type KeyValueStorage } from '@/shared/lib/storage';
 
+import { withDemo } from '../demo/demo-fetch';
+
 export interface Dependencies {
   session: SessionService;
   emails: EmailRepository;
@@ -23,9 +25,13 @@ export interface Platform {
 }
 
 /** Единственное место, где интерфейсы встречаются с реализациями */
-export function createDependencies({ fetchFn, storage, notifier }: Platform = {}): Dependencies {
+export function createDependencies({
+  fetchFn = (url, init) => fetch(url, init),
+  storage,
+  notifier,
+}: Platform = {}): Dependencies {
   const connection = new ServerConnection(DEFAULT_SERVER_URL);
-  const http = new HttpClient(connection, fetchFn);
+  const http = new HttpClient(connection, withDemo(fetchFn));
   return {
     session: new SessionService(
       new HttpAuthGateway(http),

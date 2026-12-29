@@ -17,16 +17,19 @@ interface ScreenProps {
 /** Каркас экрана: шапка и содержимое. На широком экране не растягивается на всю ширину */
 export function Screen({ title, onBack, actions, children }: ScreenProps) {
   const theme = useTheme();
+  const hasHeader = title !== undefined || onBack !== undefined;
   return (
     <SafeAreaView style={[styles.screen, { backgroundColor: theme.background }]}>
       <View style={styles.column}>
-        <View style={styles.header}>
-          {onBack && <IconButton icon="arrow-back" label="Назад" onPress={onBack} />}
-          <Text variant="title" accessibilityRole="header" style={styles.headerTitle}>
-            {title}
-          </Text>
-          {actions}
-        </View>
+        {hasHeader && (
+          <View style={styles.header}>
+            {onBack && <IconButton icon="arrow-back" label="Назад" onPress={onBack} />}
+            <Text variant="title" accessibilityRole="header" style={styles.headerTitle}>
+              {title}
+            </Text>
+            {actions}
+          </View>
+        )}
         {children}
       </View>
     </SafeAreaView>

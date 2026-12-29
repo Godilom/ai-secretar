@@ -27,6 +27,7 @@ interface InboxPageProps {
 }
 
 export function InboxPage({ notifier, onOpenEmail, onOpenCalendar }: InboxPageProps) {
+  const session = useSession();
   const { data: emails, error, isPending, refetch } = useEmails();
   const [search, setSearch] = useState('');
   const [onlyWaiting, setOnlyWaiting] = useState(true);
@@ -49,6 +50,13 @@ export function InboxPage({ notifier, onOpenEmail, onOpenCalendar }: InboxPagePr
       actions={<HeaderActions notifier={notifier} onOpenCalendar={onOpenCalendar} />}
     >
       <View style={styles.filters}>
+        {session.status === 'signedIn' && session.isDemo && (
+          <Notice
+            icon="visibility"
+            tone="warning"
+            text="Демо: письма выдуманные, ответы никуда не уходят"
+          />
+        )}
         <TextField
           label="Поиск по письмам"
           showLabel={false}

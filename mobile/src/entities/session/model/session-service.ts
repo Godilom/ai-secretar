@@ -1,3 +1,4 @@
+import { DEMO_SERVER_URL } from '@/shared/config';
 import { AppError, isAppError } from '@/shared/lib/app-error';
 
 import { normalizeServerUrl } from './server-url';
@@ -32,7 +33,7 @@ export interface Connection {
 export type SessionState =
   | { status: 'restoring' }
   | { status: 'signedOut'; serverUrl: string; notice: string | null }
-  | { status: 'signedIn'; login: string };
+  | { status: 'signedIn'; login: string; isDemo: boolean };
 
 export interface Credentials {
   server: string;
@@ -82,11 +83,11 @@ export class SessionService {
 
     this.connection.token = saved.token;
     try {
-      this.setState({ status: 'signedIn', login: await this.gateway.me() });
+      this.setSignedIn(await this.gateway.me());
     } catch (error) {
       // О недействительной сессии уже сообщил onSessionExpired
       if (!isAppError(error, 'unauthorized')) {
-        this.setState({ status: 'signedIn', login: saved.login });
+        this.setSignedIn(saved.login);
       }
     }
   }
@@ -101,7 +102,7 @@ export class SessionService {
     this.connection.token = session.token;
     await this.storage.saveSession(session);
     await this.storage.saveServerUrl(this.connection.baseUrl);
-    this.setState({ status: 'signedIn', login: session.login });
+    this.setSignedIn(session.login);
   };
 
   signOut = async (): Promise<void> => {
@@ -117,6 +118,11 @@ export class SessionService {
     this.connection.token = null;
     this.setSignedOut(notice);
     await this.storage.clearSession();
+  }
+
+  private setSignedIn(login: string): void {
+    const isDemo = this.connection.baseUrl === DEMO_SERVER_URL;
+    this.setState({ status: 'signedIn', login, isDemo });
   }
 
   private setSignedOut(notice: string | null): void {

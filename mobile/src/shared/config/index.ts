@@ -2,6 +2,9 @@
 export const DEFAULT_SERVER_URL =
   (process.env.EXPO_PUBLIC_API_URL as string | undefined) ?? 'http://127.0.0.1:8080';
 
+/** Демо-режим: по этому адресу отвечает имитация шлюза внутри приложения, в сеть ничего не уходит */
+export const DEMO_SERVER_URL = 'http://demo';
+
 export const REQUEST_TIMEOUT_MS = 15_000;
 /** Шлюз сам ждёт календарь до 30 секунд — ждём чуть дольше него */
 export const CALENDAR_TIMEOUT_MS = 35_000;

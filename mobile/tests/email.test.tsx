@@ -1,7 +1,8 @@
 import { act, screen } from '@testing-library/react-native';
 
+import type { GatewayEmail } from '@/app/demo/gateway-emulator';
+
 import { button, confirmButton, renderApp, TestPhone } from './render-app';
-import type { GatewayEmail } from '../tools/gateway-emulator';
 
 beforeEach(() => {
   jest.useFakeTimers();

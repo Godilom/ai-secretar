@@ -54,7 +54,7 @@ module.exports = defineConfig([
     },
   },
   {
-    files: ['**/*.test.{ts,tsx}', 'tests/**', 'tools/**'],
+    files: ['**/*.test.{ts,tsx}', 'tests/**', 'src/app/demo/gateway-emulator.ts'],
     rules: { 'max-lines': 'off' },
   },
   prettier,

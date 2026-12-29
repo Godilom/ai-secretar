@@ -1,12 +1,16 @@
 import { useState } from 'react';
 import { Image, KeyboardAvoidingView, ScrollView, StyleSheet, View } from 'react-native';
 
-import { isUnencrypted } from '@/entities/session';
+import { isUnencrypted, type Credentials } from '@/entities/session';
 import { useAuth } from '@/features/auth';
+import { DEFAULT_SERVER_URL, DEMO_SERVER_URL } from '@/shared/config';
 import { errorMessage } from '@/shared/lib/app-error';
 import { Button, IconButton, Notice, Screen, Text, TextField } from '@/shared/ui';
 
 import logo from '../../../../assets/icon.png';
+
+/** Единственный пользователь имитации шлюза. Не секрет: дальше телефона эти данные не уходят */
+const DEMO_USER = { login: 'daniyal', password: 'secret-password' };
 
 interface LoginPageProps {
   serverUrl: string;
@@ -18,25 +22,30 @@ export function LoginPage({ serverUrl, notice }: LoginPageProps) {
   const { signIn } = useAuth();
   const [login, setLogin] = useState('');
   const [password, setPassword] = useState('');
-  const [server, setServer] = useState(serverUrl);
+  const [server, setServer] = useState(
+    serverUrl === DEMO_SERVER_URL ? DEFAULT_SERVER_URL : serverUrl,
+  );
   const [isServerShown, setServerShown] = useState(false);
   const [isPasswordShown, setPasswordShown] = useState(false);
   const [isLoading, setLoading] = useState(false);
   const [error, setError] = useState(notice);
 
-  const submit = async () => {
+  const enter = async (credentials: Credentials) => {
     if (isLoading) return;
     setLoading(true);
     setError(null);
     try {
-      await signIn({ server, login, password });
+      await signIn(credentials);
     } catch (e) {
       setError(errorMessage(e));
       setLoading(false);
     }
   };
   const onSubmit = () => {
-    void submit();
+    void enter({ server, login, password });
+  };
+  const openDemo = () => {
+    void enter({ server: DEMO_SERVER_URL, ...DEMO_USER });
   };
 
   return (
@@ -105,6 +114,12 @@ export function LoginPage({ serverUrl, notice }: LoginPageProps) {
             {error !== null && <Notice icon="error-outline" text={error} />}
 
             <Button label="Войти" onPress={onSubmit} loading={isLoading} />
+            <Button
+              variant="tonal"
+              label="Посмотреть без сервера"
+              onPress={openDemo}
+              disabled={isLoading}
+            />
             <Button
               variant="text"
               icon="settings"

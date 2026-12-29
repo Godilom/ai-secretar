@@ -1,3 +1,4 @@
+import { DEMO_SERVER_URL } from '@/shared/config';
 import { AppError } from '@/shared/lib/app-error';
 
 import {
@@ -58,7 +59,11 @@ describe('restore', () => {
   it('живая сессия — сразу внутрь', async () => {
     const { connection, service } = setup({ session });
     await service.restore();
-    expect(service.getState()).toEqual({ status: 'signedIn', login: 'daniyal' });
+    expect(service.getState()).toEqual({
+      status: 'signedIn',
+      login: 'daniyal',
+      isDemo: false,
+    });
     expect(connection.token).toBe('tok');
   });
 
@@ -66,7 +71,11 @@ describe('restore', () => {
     const { gateway, memory, service } = setup({ session });
     gateway.me.mockRejectedValue(new AppError('network', 'Шлюз недоступен'));
     await service.restore();
-    expect(service.getState()).toEqual({ status: 'signedIn', login: 'daniyal' });
+    expect(service.getState()).toEqual({
+      status: 'signedIn',
+      login: 'daniyal',
+      isDemo: false,
+    });
     expect(memory.session).toEqual(session);
   });
 
@@ -93,7 +102,11 @@ describe('signIn', () => {
     expect(gateway.login).toHaveBeenCalledWith('daniyal', 'secret');
     expect(memory).toEqual({ session, serverUrl: 'http://192.168.0.10:8080' });
     expect(connection).toMatchObject({ baseUrl: 'http://192.168.0.10:8080', token: 'tok' });
-    expect(service.getState()).toEqual({ status: 'signedIn', login: 'daniyal' });
+    expect(service.getState()).toEqual({
+      status: 'signedIn',
+      login: 'daniyal',
+      isDemo: false,
+    });
   });
 
   it.each([
@@ -104,6 +117,12 @@ describe('signIn', () => {
     const { gateway, service } = setup();
     await expect(service.signIn(bad)).rejects.toThrow(message);
     expect(gateway.login).not.toHaveBeenCalled();
+  });
+
+  it('демо-сервер помечает сессию как демо', async () => {
+    const { service } = setup();
+    await service.signIn({ ...credentials, server: DEMO_SERVER_URL });
+    expect(service.getState()).toMatchObject({ status: 'signedIn', isDemo: true });
   });
 
   it('неверный пароль ничего не сохраняет', async () => {
