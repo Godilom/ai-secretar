@@ -97,7 +97,8 @@ def venv_python():
 
 
 def binaries(instance):
-    suffix = ".exe" if WINDOWS else ""
+    # Unsuffixed names are reserved for the per-service data directories.
+    suffix = ".exe" if WINDOWS else ".bin"
     return {label: instance / (label + suffix) for label in ALL_GO_MODULES}
 
 

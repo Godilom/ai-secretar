@@ -300,6 +300,14 @@ class NativeRuntime(unittest.TestCase):
 
 
 class RuntimePolicy(unittest.TestCase):
+    def test_binaries_do_not_overlap_service_directories(self):
+        from unittest.mock import patch
+        root = Path("profile")
+        directories = {root / name for name in manage.ALL_GO_MODULES}
+        for windows in (False, True):
+            with self.subTest(windows=windows), patch.object(manage, "WINDOWS", windows):
+                self.assertFalse(directories.intersection(manage.binaries(root).values()))
+
     def test_circuit_and_fatal_errors(self):
         import runtime
         item = {}
