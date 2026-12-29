@@ -133,6 +133,7 @@ void main() {
       live.start();
       receive();
       await tester.pump();
+      await tester.pump();
       await tester.pump(const Duration(seconds: 1));
       expect(find.text('Новое письмо\n«Созвон»'), findsOneWidget);
       expect(notifier.shown, isEmpty);
