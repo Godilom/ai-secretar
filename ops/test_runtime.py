@@ -28,6 +28,15 @@ def ports(n):
             s.close()
 
 
+def occupy(server, port):
+    # Linux may still have TIME_WAIT connections from a previous scenario.
+    # Match the native bind policy, then hold a real listening socket.
+    if os.name != "nt":
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", port))
+    server.listen()
+
+
 class NativeRuntime(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -106,8 +115,7 @@ class NativeRuntime(unittest.TestCase):
                 self.pid.unlink(missing_ok=True)
                 foreign.terminate()
         with socket.socket() as listener:
-            listener.bind(("127.0.0.1", self.http))
-            listener.listen()
+            occupy(listener, self.http)
             self.assertIn("port", self.cli("start", False).lower())
             self.assertEqual(listener.getsockname()[1], self.http)
 
@@ -145,8 +153,7 @@ class NativeRuntime(unittest.TestCase):
         self.config.write_text(self.base + "TELEGRAM_BOT_TOKEN=synthetic-without-service-key\n")
         with socket.socket() as calendar, socket.socket() as agent:
             for server, port in ((calendar, self.cal), (agent, self.agent)):
-                server.bind(("127.0.0.1", port))
-                server.listen()
+                occupy(server, port)
             self.cli("start")
             s = self.snapshot()
             self.assertEqual(s["state"], "DEGRADED")
