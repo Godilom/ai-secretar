@@ -2,10 +2,10 @@ import 'package:material_ui/material_ui.dart';
 
 import '../api.dart';
 import '../draft_store.dart';
+import '../entities/mail/mail_presets.dart';
 import '../l10n.dart';
 import '../models.dart';
 import '../ui.dart';
-import 'onboarding_screen.dart';
 
 /// Менеджер нескольких почтовых аккаунтов: добавление, редактирование,
 /// проверка соединения (IMAP/SMTP), включение/отключение, выбор основного,
@@ -16,12 +16,14 @@ class AccountsScreen extends StatefulWidget {
     required this.api,
     required this.login,
     this.settings,
+    this.isActive = true,
     this.onAccountsChanged,
   });
 
   final ApiClient api;
   final String login;
   final UserSettings? settings;
+  final bool isActive;
   final void Function(List<MailAccount> accounts)? onAccountsChanged;
 
   @override
@@ -31,6 +33,7 @@ class AccountsScreen extends StatefulWidget {
 class _AccountsScreenState extends State<AccountsScreen> {
   List<MailAccount>? _accounts;
   String? _error;
+  int _request = 0;
   final Map<int, ConnectionTestResult> _testResults = {};
   final Set<int> _busyIds = {};
 
@@ -40,19 +43,28 @@ class _AccountsScreenState extends State<AccountsScreen> {
     _load();
   }
 
+  @override
+  void didUpdateWidget(covariant AccountsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.isActive && widget.isActive) {
+      _load();
+    }
+  }
+
   S get _s => S.fromLanguage(widget.settings?.language);
 
   Future<void> _load() async {
+    final request = ++_request;
     try {
       final list = await widget.api.accounts(includeArchived: true);
-      if (!mounted) return;
+      if (!mounted || request != _request) return;
       widget.onAccountsChanged?.call(list.where((a) => !a.archived).toList());
       setState(() {
         _accounts = list;
         _error = null;
       });
     } on ApiException catch (e) {
-      if (mounted) setState(() => _error = e.message);
+      if (mounted && request == _request) setState(() => _error = e.message);
     }
   }
 
@@ -64,6 +76,7 @@ class _AccountsScreenState extends State<AccountsScreen> {
   }
 
   Future<void> _withBusy(int id, Future<void> Function() action) async {
+    if (_busyIds.contains(id)) return;
     setState(() => _busyIds.add(id));
     try {
       await action();
@@ -199,100 +212,111 @@ class _AccountsScreenState extends State<AccountsScreen> {
     final accounts = _accounts;
     final active = accounts?.where((a) => !a.archived).toList() ?? const [];
     final archived = accounts?.where((a) => a.archived).toList() ?? const [];
+    final compact = MediaQuery.sizeOf(context).width < 400;
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(_s.navAccounts),
+        titleSpacing: compact ? 12 : 16,
+        title: Text(_s.navAccounts, overflow: TextOverflow.ellipsis),
         actions: [
-          FilledButton.icon(
-            onPressed: () => _openEditor(),
-            icon: const Icon(Icons.add, size: 18),
-            label: Text(_s.add),
-          ),
-          const SizedBox(width: 8),
+          if (compact)
+            IconButton.filled(
+              tooltip: _s.add,
+              onPressed: () => _openEditor(),
+              icon: const Icon(Icons.add, size: 20),
+            )
+          else
+            FilledButton.icon(
+              onPressed: () => _openEditor(),
+              icon: const Icon(Icons.add, size: 18),
+              label: Text(_s.add),
+            ),
+          const SizedBox(width: 4),
           IconButton(
             tooltip: _s.refresh,
             icon: const Icon(Icons.refresh),
             onPressed: _load,
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 4),
         ],
       ),
-      body: accounts == null
-          ? (_error != null
-                ? Center(
-                    child: EmptyState(
-                      icon: Icons.cloud_off,
-                      title: _error!,
-                      action: TextButton(
-                        onPressed: _load,
-                        child: Text(_s.retry),
-                      ),
-                    ),
-                  )
-                : const SkeletonList(count: 3))
-          : RefreshIndicator(
-              onRefresh: _load,
-              child: accounts.isEmpty
-                  ? ListView(
-                      children: [
-                        EmptyState(
-                          icon: Icons.alternate_email,
-                          title: _s.t(
-                            'Почтовые аккаунты не подключены',
-                            'No mail accounts connected',
-                          ),
-                          subtitle: _s.t(
-                            'Добавьте один или несколько ящиков IMAP/SMTP с независимыми интервалами синхронизации',
-                            'Add one or more IMAP/SMTP mailboxes with independent sync schedules',
-                          ),
-                          action: FilledButton.icon(
-                            onPressed: () => _openEditor(),
-                            icon: const Icon(Icons.add, size: 18),
-                            label: Text(
-                              _s.t('Добавить аккаунт', 'Add mail account'),
-                            ),
-                          ),
+      body: CenteredContent(
+        child: accounts == null
+            ? (_error != null
+                  ? Center(
+                      child: EmptyState(
+                        icon: Icons.cloud_off,
+                        title: _error!,
+                        action: TextButton(
+                          onPressed: _load,
+                          child: Text(_s.retry),
                         ),
-                      ],
+                      ),
                     )
-                  : ListView(
-                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
-                      children: [
-                        if (_error != null) ...[
-                          InlineAlert(
-                            message: _error!,
-                            actionLabel: _s.retry,
-                            onAction: _load,
-                          ),
-                          const SizedBox(height: 12),
-                        ],
-                        for (final acc in active) ...[
-                          _buildAccountCard(acc),
-                          const SizedBox(height: 12),
-                        ],
-                        if (archived.isNotEmpty) ...[
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(4, 12, 4, 8),
-                            child: Text(
-                              _s.t('Архивные аккаунты', 'Archived accounts'),
-                              style: Theme.of(context).textTheme.titleSmall
-                                  ?.copyWith(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurfaceVariant,
-                                    fontWeight: FontWeight.w700,
-                                  ),
+                  : const SkeletonList(count: 3))
+            : RefreshIndicator(
+                onRefresh: _load,
+                child: accounts.isEmpty
+                    ? ListView(
+                        children: [
+                          EmptyState(
+                            icon: Icons.alternate_email,
+                            title: _s.t(
+                              'Почтовые аккаунты не подключены',
+                              'No mail accounts connected',
+                            ),
+                            subtitle: _s.t(
+                              'Добавьте один или несколько ящиков IMAP/SMTP с независимыми интервалами синхронизации',
+                              'Add one or more IMAP/SMTP mailboxes with independent sync schedules',
+                            ),
+                            action: FilledButton.icon(
+                              onPressed: () => _openEditor(),
+                              icon: const Icon(Icons.add, size: 18),
+                              label: Text(
+                                _s.t('Добавить аккаунт', 'Add mail account'),
+                              ),
                             ),
                           ),
-                          for (final acc in archived) ...[
+                        ],
+                      )
+                    : ListView(
+                        padding: AppSpacing.pagePadding(context),
+                        children: [
+                          if (_error != null) ...[
+                            InlineAlert(
+                              message: _error!,
+                              actionLabel: _s.retry,
+                              onAction: _load,
+                            ),
+                            const SizedBox(height: 12),
+                          ],
+                          for (final acc in active) ...[
                             _buildAccountCard(acc),
-                            const SizedBox(height: 10),
+                            const SizedBox(height: 12),
+                          ],
+                          if (archived.isNotEmpty) ...[
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(4, 12, 4, 8),
+                              child: Text(
+                                _s.t('Архивные аккаунты', 'Archived accounts'),
+                                style: Theme.of(context).textTheme.titleSmall
+                                    ?.copyWith(
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .onSurfaceVariant,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                              ),
+                            ),
+                            for (final acc in archived) ...[
+                              _buildAccountCard(acc),
+                              const SizedBox(height: 10),
+                            ],
                           ],
                         ],
-                      ],
-                    ),
-            ),
+                      ),
+              ),
+      ),
     );
   }
 
@@ -340,7 +364,10 @@ class _AccountsScreenState extends State<AccountsScreen> {
                             )
                           else
                             Pill(
-                              label: acc.sync.status,
+                              label: humanSyncStatus(
+                                acc.sync.status,
+                                isEn: _s.isEn,
+                              ),
                               bg: syncBg,
                               fg: syncFg,
                             ),
@@ -468,10 +495,19 @@ class _AccountsScreenState extends State<AccountsScreen> {
     final s = Theme.of(context).colorScheme;
     return Row(
       mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Icon(icon, size: 14, color: s.onSurfaceVariant),
+        Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: Icon(icon, size: 14, color: s.onSurfaceVariant),
+        ),
         const SizedBox(width: 5),
-        Text(text, style: TextStyle(fontSize: 12.5, color: s.onSurfaceVariant)),
+        Flexible(
+          child: Text(
+            text,
+            style: TextStyle(fontSize: 12.5, color: s.onSurfaceVariant),
+          ),
+        ),
       ],
     );
   }
@@ -564,6 +600,7 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
   }
 
   Future<void> _submit() async {
+    if (_saving) return;
     final sender = _sender.text.trim();
     if (sender.isEmpty || !sender.contains('@')) {
       setState(
@@ -633,262 +670,226 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
             ? s.t('Новый почтовый аккаунт', 'Add Mail Account')
             : s.t('Настройки аккаунта', 'Edit Mail Account'),
       ),
-      content: SizedBox(
-        width: 460,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (widget.existing == null) ...[
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: [
-                    for (final p in mailPresets)
-                      ActionChip(
-                        label: Text(p.name),
-                        onPressed: () => setState(() {
-                          if (p.imapHost.isNotEmpty) {
-                            _imapHost.text = p.imapHost;
-                          }
-                          _imapPort.text = p.imapPort.toString();
-                          if (p.smtpHost.isNotEmpty) {
-                            _smtpHost.text = p.smtpHost;
-                          }
-                          _smtpPort.text = p.smtpPort.toString();
-                        }),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-              ],
-              TextField(
-                controller: _displayName,
-                decoration: InputDecoration(
-                  labelText: s.t('Название', 'Display name'),
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _sender,
-                decoration: InputDecoration(
-                  labelText: s.t('Email отправителя', 'Sender address'),
-                ),
-              ),
-              const SizedBox(height: 10),
-              Row(
+      content: ResponsiveDialogContent(
+        maxWidth: 460,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (widget.existing == null) ...[
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
                 children: [
-                  Expanded(
-                    flex: 3,
-                    child: TextField(
-                      controller: _imapHost,
-                      decoration: const InputDecoration(labelText: 'IMAP host'),
+                  for (final p in mailPresets)
+                    ActionChip(
+                      label: Text(p.name),
+                      onPressed: () => setState(() {
+                        if (p.imapHost.isNotEmpty) {
+                          _imapHost.text = p.imapHost;
+                        }
+                        _imapPort.text = p.imapPort.toString();
+                        if (p.smtpHost.isNotEmpty) {
+                          _smtpHost.text = p.smtpHost;
+                        }
+                        _smtpPort.text = p.smtpPort.toString();
+                      }),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: TextField(
-                      controller: _imapPort,
-                      decoration: const InputDecoration(labelText: 'Port'),
-                      keyboardType: TextInputType.number,
-                    ),
-                  ),
                 ],
               ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _imapUser,
-                decoration: InputDecoration(
-                  labelText: s.t('Логин IMAP', 'IMAP username'),
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _imapPass,
-                obscureText: true,
-                decoration: InputDecoration(
-                  labelText: s.t(
-                    'Пароль IMAP (только запись)',
-                    'IMAP password (write-only)',
-                  ),
-                  helperText: widget.existing?.hasImapPassword == true
-                      ? s.t(
-                          'Сохранён в зашифрованном виде — оставьте пустым, чтобы не менять',
-                          'Encrypted secret saved — leave blank to keep current',
-                        )
-                      : null,
-                ),
-              ),
-              if (widget.existing?.hasImapPassword == true)
-                CheckboxListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  value: _clearImapPass,
-                  onChanged: (v) => setState(() => _clearImapPass = v ?? false),
-                  title: Text(
-                    s.t(
-                      'Удалить сохранённый пароль IMAP',
-                      'Clear saved IMAP secret',
-                    ),
-                  ),
-                ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    flex: 3,
-                    child: TextField(
-                      controller: _smtpHost,
-                      decoration: const InputDecoration(labelText: 'SMTP host'),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: TextField(
-                      controller: _smtpPort,
-                      decoration: const InputDecoration(labelText: 'Port'),
-                      keyboardType: TextInputType.number,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _smtpUser,
-                decoration: InputDecoration(
-                  labelText: s.t('Логин SMTP', 'SMTP username'),
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _smtpPass,
-                obscureText: true,
-                decoration: InputDecoration(
-                  labelText: s.t(
-                    'Пароль SMTP (только запись)',
-                    'SMTP password (write-only)',
-                  ),
-                  helperText: widget.existing?.hasSmtpPassword == true
-                      ? s.t(
-                          'Сохранён в зашифрованном виде — оставьте пустым, чтобы не менять',
-                          'Encrypted secret saved — leave blank to keep current',
-                        )
-                      : null,
-                ),
-              ),
-              if (widget.existing?.hasSmtpPassword == true)
-                CheckboxListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  value: _clearSmtpPass,
-                  onChanged: (v) => setState(() => _clearSmtpPass = v ?? false),
-                  title: Text(
-                    s.t(
-                      'Удалить сохранённый пароль SMTP',
-                      'Clear saved SMTP secret',
-                    ),
-                  ),
-                ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _folder,
-                      decoration: InputDecoration(
-                        labelText: s.t('Папка IMAP', 'IMAP folder'),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: TextField(
-                      controller: _interval,
-                      decoration: InputDecoration(
-                        labelText: s.t('Интервал (сек)', 'Interval (sec)'),
-                      ),
-                      keyboardType: TextInputType.number,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    flex: 2,
-                    child: DropdownButtonFormField<String>(
-                      isExpanded: true,
-                      initialValue: _syncMode == 'unseen' ? 'unseen' : 'all',
-                      decoration: InputDecoration(
-                        labelText: s.t('Режим синхронизации', 'Sync mode'),
-                      ),
-                      items: [
-                        DropdownMenuItem(
-                          value: 'all',
-                          child: Text(
-                            s.t('История + инкремент', 'History + incremental'),
-                          ),
-                        ),
-                        DropdownMenuItem(
-                          value: 'unseen',
-                          child: Text(
-                            s.t('Только непрочитанные', 'Unseen only'),
-                          ),
-                        ),
-                      ],
-                      onChanged: (v) => setState(() => _syncMode = v ?? 'all'),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: TextField(
-                      controller: _backfillDays,
-                      decoration: InputDecoration(
-                        labelText: s.t('Глубина (дн)', 'Backfill (d)'),
-                      ),
-                      keyboardType: TextInputType.number,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _sentFolder,
-                      decoration: InputDecoration(
-                        labelText: s.t(
-                          'Папка «Отправленные»',
-                          'Sent folder (optional)',
-                        ),
-                        hintText: 'Sent',
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: TextField(
-                      controller: _trustedAuthHosts,
-                      decoration: InputDecoration(
-                        labelText: s.t(
-                          'MX для разбора заголовков',
-                          'MX for header parsing',
-                        ),
-                        hintText: 'mx.example.com',
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              if (_error != null) ...[
-                const SizedBox(height: 12),
-                InlineAlert(message: _error!),
-              ],
+              const SizedBox(height: 12),
             ],
-          ),
+            TextField(
+              controller: _displayName,
+              decoration: InputDecoration(
+                labelText: s.t('Название', 'Display name'),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _sender,
+              decoration: InputDecoration(
+                labelText: s.t('Email отправителя', 'Sender address'),
+              ),
+            ),
+            const SizedBox(height: 10),
+            ResponsiveFieldPair(
+              firstFlex: 3,
+              secondFlex: 1,
+              first: TextField(
+                controller: _imapHost,
+                decoration: const InputDecoration(labelText: 'IMAP host'),
+              ),
+              second: TextField(
+                controller: _imapPort,
+                decoration: const InputDecoration(labelText: 'Port'),
+                keyboardType: TextInputType.number,
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _imapUser,
+              decoration: InputDecoration(
+                labelText: s.t('Логин IMAP', 'IMAP username'),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _imapPass,
+              obscureText: true,
+              decoration: InputDecoration(
+                labelText: s.t(
+                  'Пароль IMAP (только запись)',
+                  'IMAP password (write-only)',
+                ),
+                helperText: widget.existing?.hasImapPassword == true
+                    ? s.t(
+                        'Сохранён в зашифрованном виде — оставьте пустым, чтобы не менять',
+                        'Encrypted secret saved — leave blank to keep current',
+                      )
+                    : null,
+              ),
+            ),
+            if (widget.existing?.hasImapPassword == true)
+              CheckboxListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                value: _clearImapPass,
+                onChanged: (v) => setState(() => _clearImapPass = v ?? false),
+                title: Text(
+                  s.t(
+                    'Удалить сохранённый пароль IMAP',
+                    'Clear saved IMAP secret',
+                  ),
+                ),
+              ),
+            const SizedBox(height: 10),
+            ResponsiveFieldPair(
+              firstFlex: 3,
+              secondFlex: 1,
+              first: TextField(
+                controller: _smtpHost,
+                decoration: const InputDecoration(labelText: 'SMTP host'),
+              ),
+              second: TextField(
+                controller: _smtpPort,
+                decoration: const InputDecoration(labelText: 'Port'),
+                keyboardType: TextInputType.number,
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _smtpUser,
+              decoration: InputDecoration(
+                labelText: s.t('Логин SMTP', 'SMTP username'),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _smtpPass,
+              obscureText: true,
+              decoration: InputDecoration(
+                labelText: s.t(
+                  'Пароль SMTP (только запись)',
+                  'SMTP password (write-only)',
+                ),
+                helperText: widget.existing?.hasSmtpPassword == true
+                    ? s.t(
+                        'Сохранён в зашифрованном виде — оставьте пустым, чтобы не менять',
+                        'Encrypted secret saved — leave blank to keep current',
+                      )
+                    : null,
+              ),
+            ),
+            if (widget.existing?.hasSmtpPassword == true)
+              CheckboxListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                value: _clearSmtpPass,
+                onChanged: (v) => setState(() => _clearSmtpPass = v ?? false),
+                title: Text(
+                  s.t(
+                    'Удалить сохранённый пароль SMTP',
+                    'Clear saved SMTP secret',
+                  ),
+                ),
+              ),
+            const SizedBox(height: 10),
+            ResponsiveFieldPair(
+              first: TextField(
+                controller: _folder,
+                decoration: InputDecoration(
+                  labelText: s.t('Папка IMAP', 'IMAP folder'),
+                ),
+              ),
+              second: TextField(
+                controller: _interval,
+                decoration: InputDecoration(
+                  labelText: s.t('Интервал (сек)', 'Interval (sec)'),
+                ),
+                keyboardType: TextInputType.number,
+              ),
+            ),
+            const SizedBox(height: 10),
+            ResponsiveFieldPair(
+              firstFlex: 2,
+              secondFlex: 1,
+              first: DropdownButtonFormField<String>(
+                isExpanded: true,
+                initialValue: _syncMode == 'unseen' ? 'unseen' : 'all',
+                decoration: InputDecoration(
+                  labelText: s.t('Режим синхронизации', 'Sync mode'),
+                ),
+                items: [
+                  DropdownMenuItem(
+                    value: 'all',
+                    child: Text(
+                      s.t('История + инкремент', 'History + incremental'),
+                    ),
+                  ),
+                  DropdownMenuItem(
+                    value: 'unseen',
+                    child: Text(s.t('Только непрочитанные', 'Unseen only')),
+                  ),
+                ],
+                onChanged: (v) => setState(() => _syncMode = v ?? 'all'),
+              ),
+              second: TextField(
+                controller: _backfillDays,
+                decoration: InputDecoration(
+                  labelText: s.t('Глубина (дн)', 'Backfill (d)'),
+                ),
+                keyboardType: TextInputType.number,
+              ),
+            ),
+            const SizedBox(height: 10),
+            ResponsiveFieldPair(
+              first: TextField(
+                controller: _sentFolder,
+                decoration: InputDecoration(
+                  labelText: s.t(
+                    'Папка «Отправленные»',
+                    'Sent folder (optional)',
+                  ),
+                  hintText: 'Sent',
+                ),
+              ),
+              second: TextField(
+                controller: _trustedAuthHosts,
+                decoration: InputDecoration(
+                  labelText: s.t(
+                    'MX для разбора заголовков',
+                    'MX for header parsing',
+                  ),
+                  hintText: 'mx.example.com',
+                ),
+              ),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 12),
+              InlineAlert(message: _error!),
+            ],
+          ],
         ),
       ),
       actions: [

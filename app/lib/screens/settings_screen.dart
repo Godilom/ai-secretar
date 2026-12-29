@@ -4,12 +4,13 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../api.dart';
+import '../entities/mail/mail_presets.dart';
+import '../features/telegram/telegram_settings_section.dart';
 import '../l10n.dart';
 import '../models.dart';
 import '../ui.dart';
-import 'onboarding_screen.dart';
 
-/// Полный раздел настроек AI Secretary v0.5.0 (14 функциональных категорий).
+/// Полный раздел настроек AI Secretary (14 функциональных категорий + Telegram).
 /// Каждый элемент управления связан с реальным серверным API Core.
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
@@ -18,6 +19,7 @@ class SettingsScreen extends StatefulWidget {
     required this.login,
     required this.settings,
     required this.accounts,
+    this.isActive = true,
     required this.onSettingsChanged,
     required this.onOpenAccounts,
     required this.onOpenOnboarding,
@@ -30,6 +32,7 @@ class SettingsScreen extends StatefulWidget {
   final String login;
   final UserSettings settings;
   final List<MailAccount> accounts;
+  final bool isActive;
   final void Function(UserSettings settings) onSettingsChanged;
   final VoidCallback onOpenAccounts;
   final VoidCallback onOpenOnboarding;
@@ -42,6 +45,11 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
+  final _keyTelegram = GlobalKey();
+  final _keyNotifications = GlobalKey();
+  final _keySecurity = GlobalKey();
+  final _keyAi = GlobalKey();
+
   late final _displayName = TextEditingController(
     text: widget.settings.displayName,
   );
@@ -64,6 +72,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   bool _saving = false;
   bool _tgBusy = false;
+  int _loadSeq = 0;
+  final Set<int> _revokingSessionIds = {};
   List<SessionInfo> _sessions = const [];
   BackupStatus? _backup;
   Map<String, String> _systemStatus = const {};
@@ -82,6 +92,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void didUpdateWidget(covariant SettingsScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!oldWidget.isActive && widget.isActive) {
+      _loadAux();
+    }
     if (oldWidget.settings.version != widget.settings.version) {
       final prev = oldWidget.settings;
       final next = widget.settings;
@@ -102,6 +115,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  void _scrollToSection(GlobalKey key) {
+    final ctx = key.currentContext;
+    if (ctx != null) {
+      Scrollable.ensureVisible(
+        ctx,
+        duration: const Duration(milliseconds: 250),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
   @override
   void dispose() {
     _displayName.dispose();
@@ -118,56 +142,66 @@ class _SettingsScreenState extends State<SettingsScreen> {
   S get _s => S.fromLanguage(widget.settings.language);
 
   Future<void> _loadAux() async {
+    final seq = ++_loadSeq;
+    final tokenAtStart = widget.api.token;
     final failed = <String>[];
+    bool stillValid() =>
+        mounted && seq == _loadSeq && widget.api.token == tokenAtStart;
+
     Future<void> fetch<T>(
       String label,
       Future<T> Function() load,
       void Function(T) apply,
     ) async {
-      if (!mounted) return;
+      if (!stillValid()) return;
       try {
         final value = await load();
-        if (mounted) apply(value);
+        if (stillValid()) apply(value);
       } catch (_) {
         failed.add(label);
       }
     }
 
-    await fetch(
-      _s.t('настройки', 'settings'),
-      widget.api.settings,
-      widget.onSettingsChanged,
-    );
-    await fetch(
-      _s.t('сессии', 'sessions'),
-      widget.api.sessions,
-      (v) => setState(() => _sessions = v),
-    );
-    await fetch(
-      _s.t('резервное копирование', 'backup'),
-      widget.api.backupStatus,
-      (v) => setState(() => _backup = v),
-    );
-    await fetch(
-      _s.t('состояние системы', 'status'),
-      widget.api.systemStatus,
-      (v) => setState(() => _systemStatus = v),
-    );
-    try {
-      final tg = await widget.api.telegramStatus();
-      if (mounted) {
-        setState(() {
-          _telegram = tg;
-          if (tg?.activeTokenExpiresAt == null) _pendingTgToken = null;
-          _tgError = null;
-        });
-      }
-    } on ApiException catch (e) {
-      if (mounted) setState(() => _tgError = e.message);
-    } catch (_) {
-      // Telegram integration is strictly optional; do not fail settings screen.
-    }
-    if (mounted) {
+    await Future.wait([
+      fetch(
+        _s.t('настройки', 'settings'),
+        widget.api.settings,
+        widget.onSettingsChanged,
+      ),
+      fetch(
+        _s.t('сессии', 'sessions'),
+        widget.api.sessions,
+        (v) => setState(() => _sessions = v),
+      ),
+      fetch(
+        _s.t('резервное копирование', 'backup'),
+        widget.api.backupStatus,
+        (v) => setState(() => _backup = v),
+      ),
+      fetch(
+        _s.t('состояние системы', 'status'),
+        widget.api.systemStatus,
+        (v) => setState(() => _systemStatus = v),
+      ),
+      () async {
+        try {
+          final tg = await widget.api.telegramStatus();
+          if (stillValid()) {
+            setState(() {
+              _telegram = tg;
+              if (tg?.activeTokenExpiresAt == null) _pendingTgToken = null;
+              _tgError = null;
+            });
+          }
+        } on ApiException catch (e) {
+          if (stillValid()) setState(() => _tgError = e.message);
+        } catch (_) {
+          // Telegram integration is strictly optional; do not fail settings screen.
+        }
+      }(),
+    ]);
+
+    if (stillValid()) {
       setState(
         () => _loadError = failed.isEmpty
             ? null
@@ -184,6 +218,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _patch(Map<String, dynamic> body, {String? okMessage}) async {
+    if (_saving) return;
     setState(() {
       _saving = true;
       _error = null;
@@ -206,6 +241,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _changePassword() async {
+    if (_saving) return;
     if (_curPass.text.isEmpty || _newPass.text.runes.length < 10) {
       _toast(
         _s.t(
@@ -244,12 +280,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
       await widget.onLogout();
       return;
     }
+    if (_revokingSessionIds.contains(session.id)) return;
+    setState(() => _revokingSessionIds.add(session.id));
     try {
       await widget.api.revokeSession(session.id);
       _toast(_s.t('Сессия отозвана', 'Session revoked'));
       if (mounted) await _loadAux();
     } on ApiException catch (e) {
       _toast(e.message);
+    } finally {
+      if (mounted) setState(() => _revokingSessionIds.remove(session.id));
     }
   }
 
@@ -267,13 +307,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
               'Configuration Export (No Secrets)',
             ),
           ),
-          content: SizedBox(
-            width: 500,
-            child: SingleChildScrollView(
-              child: SelectableText(
-                pretty,
-                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-              ),
+          content: ResponsiveDialogContent(
+            maxWidth: 500,
+            child: SelectableText(
+              pretty,
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
             ),
           ),
           actions: [
@@ -311,6 +349,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final activeAccounts = widget.accounts.where((a) => !a.archived).toList();
+    final compact = MediaQuery.sizeOf(context).width < 430;
 
     return Scaffold(
       appBar: AppBar(
@@ -324,48 +363,85 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(width: 4),
         ],
       ),
-      body: RefreshIndicator(
-        onRefresh: _loadAux,
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 40),
-          children: [
-            if (_loadError != null) InlineAlert(message: _loadError!),
-            if (_error != null) ...[
-              InlineAlert(message: _error!),
-              const SizedBox(height: 12),
-            ],
-
-            // 1. Профиль пользователя
-            SectionCard(
-              icon: Icons.person_outline,
-              title: _s.t('Профиль пользователя', 'User Profile'),
-              trailing: TextButton.icon(
-                onPressed: widget.onOpenOnboarding,
-                icon: const Icon(Icons.auto_fix_high, size: 16),
-                label: Text(_s.t('Мастер настройки', 'Setup Wizard')),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '${_s.t("Логин", "Login")}: ${widget.login}',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: scheme.onSurfaceVariant,
+      body: CenteredContent(
+        child: RefreshIndicator(
+          onRefresh: _loadAux,
+          child: ListView(
+            padding: AppSpacing.pagePadding(context, bottom: 40),
+            children: [
+              // Quick section jump bar (inside main ListView so vertical Scrollable stays first)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    ActionChip(
+                      avatar: const Icon(Icons.send_outlined, size: 15),
+                      label: const Text('Telegram'),
+                      onPressed: () => _scrollToSection(_keyTelegram),
                     ),
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _displayName,
-                          decoration: InputDecoration(
-                            labelText: _s.t('Отображаемое имя', 'Display name'),
-                          ),
+                    ActionChip(
+                      avatar: const Icon(Icons.auto_awesome, size: 15),
+                      label: Text(_s.t('ИИ', 'AI')),
+                      onPressed: () => _scrollToSection(_keyAi),
+                    ),
+                    ActionChip(
+                      avatar: const Icon(
+                        Icons.notifications_outlined,
+                        size: 15,
+                      ),
+                      label: Text(_s.t('Уведомления', 'Notifications')),
+                      onPressed: () => _scrollToSection(_keyNotifications),
+                    ),
+                    ActionChip(
+                      avatar: const Icon(Icons.shield_outlined, size: 15),
+                      label: Text(_s.t('Безопасность', 'Security')),
+                      onPressed: () => _scrollToSection(_keySecurity),
+                    ),
+                  ],
+                ),
+              ),
+              if (_loadError != null) ...[
+                InlineAlert(
+                  message: _loadError!,
+                  actionLabel: _s.retry,
+                  onAction: _loadAux,
+                ),
+                const SizedBox(height: 12),
+              ],
+              if (_error != null) ...[
+                InlineAlert(message: _error!),
+                const SizedBox(height: 12),
+              ],
+
+              // 1. Профиль пользователя
+              SectionCard(
+                icon: Icons.person_outline,
+                title: _s.t('Профиль пользователя', 'User Profile'),
+                trailing: TextButton.icon(
+                  onPressed: widget.onOpenOnboarding,
+                  icon: const Icon(Icons.auto_fix_high, size: 16),
+                  label: Text(_s.t('Мастер настройки', 'Setup Wizard')),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${_s.t("Логин", "Login")}: ${widget.login}',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    ResponsiveFieldAction(
+                      field: TextField(
+                        controller: _displayName,
+                        decoration: InputDecoration(
+                          labelText: _s.t('Отображаемое имя', 'Display name'),
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      FilledButton(
+                      action: FilledButton(
                         onPressed: _saving
                             ? null
                             : () => _patch(
@@ -381,127 +457,164 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               ),
                         child: Text(_s.save),
                       ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 12),
-
-            // 2. Внешний вид
-            SectionCard(
-              icon: Icons.palette_outlined,
-              title: _s.t('Внешний вид', 'Appearance'),
-              child: SegmentedButton<String>(
-                segments: [
-                  ButtonSegment(
-                    value: 'system',
-                    icon: const Icon(Icons.brightness_auto, size: 16),
-                    label: Text(_s.t('Системная', 'System')),
-                  ),
-                  ButtonSegment(
-                    value: 'light',
-                    icon: const Icon(Icons.light_mode_outlined, size: 16),
-                    label: Text(_s.t('Светлая', 'Light')),
-                  ),
-                  ButtonSegment(
-                    value: 'dark',
-                    icon: const Icon(Icons.dark_mode_outlined, size: 16),
-                    label: Text(_s.t('Тёмная', 'Dark')),
-                  ),
-                ],
-                selected: {st.themeMode},
-                onSelectionChanged: _saving
-                    ? null
-                    : (v) => _patch({
-                        'appearance': {'theme_mode': v.first},
-                      }),
-              ),
-            ),
-            const SizedBox(height: 12),
-
-            // 3. Язык и регион
-            SectionCard(
-              icon: Icons.translate,
-              title: _s.t('Язык и регион', 'Language & Region'),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SegmentedButton<String>(
-                    segments: const [
-                      ButtonSegment(value: 'ru', label: Text('Русский (ru)')),
-                      ButtonSegment(value: 'en', label: Text('English (en)')),
-                    ],
-                    selected: {
-                      st.language.toLowerCase().startsWith('en') ? 'en' : 'ru',
-                    },
-                    onSelectionChanged: _saving
-                        ? null
-                        : (v) => _patch(
-                            {'language': v.first},
-                            okMessage: v.first == 'en'
-                                ? 'Language switched to English'
-                                : 'Язык переключён на русский',
-                          ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    _s.t(
-                      'Применяется в интерфейсе, ответах ИИ-агента, событиях Outbox и ошибках календаря.',
-                      'Applied across UI, AI Agent drafts, Outbox events, and Calendar MCP responses.',
                     ),
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-            const SizedBox(height: 12),
+              const SizedBox(height: 12),
 
-            // 4. Часовой пояс
-            SectionCard(
-              icon: Icons.public,
-              title: _s.t('Часовой пояс', 'Timezone'),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [
-                      for (final tz in commonTimezones.take(8))
-                        ChoiceChip(
-                          label: Text(tz),
-                          selected: st.timezone == tz,
-                          onSelected: _saving
-                              ? null
-                              : (_) {
-                                  _timezone.text = tz;
-                                  _patch(
-                                    {'timezone': tz},
-                                    okMessage: _s.t(
-                                      'Часовой пояс: $tz',
-                                      'Timezone updated: $tz',
-                                    ),
-                                  );
-                                },
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _timezone,
-                          decoration: InputDecoration(
-                            labelText: _s.t('IANA-пояс', 'IANA timezone'),
-                          ),
+              // 2. Внешний вид
+              SectionCard(
+                icon: Icons.palette_outlined,
+                title: _s.t('Внешний вид', 'Appearance'),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: SegmentedButton<String>(
+                    showSelectedIcon: false,
+                    segments: [
+                      ButtonSegment(
+                        value: 'system',
+                        icon: compact
+                            ? null
+                            : const Icon(Icons.brightness_auto, size: 16),
+                        label: Text(
+                          _s.t('Системная', 'System'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      FilledButton(
+                      ButtonSegment(
+                        value: 'light',
+                        icon: compact
+                            ? null
+                            : const Icon(Icons.light_mode_outlined, size: 16),
+                        label: Text(
+                          _s.t('Светлая', 'Light'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      ButtonSegment(
+                        value: 'dark',
+                        icon: compact
+                            ? null
+                            : const Icon(Icons.dark_mode_outlined, size: 16),
+                        label: Text(
+                          _s.t('Тёмная', 'Dark'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                    selected: {st.themeMode},
+                    onSelectionChanged: _saving
+                        ? null
+                        : (v) => _patch({
+                            'appearance': {'theme_mode': v.first},
+                          }),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+
+              // 3. Язык и регион
+              SectionCard(
+                icon: Icons.translate,
+                title: _s.t('Язык и регион', 'Language & Region'),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(
+                      width: double.infinity,
+                      child: SegmentedButton<String>(
+                        showSelectedIcon: false,
+                        segments: const [
+                          ButtonSegment(
+                            value: 'ru',
+                            label: Text(
+                              'Русский (ru)',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          ButtonSegment(
+                            value: 'en',
+                            label: Text(
+                              'English (en)',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                        selected: {
+                          st.language.toLowerCase().startsWith('en')
+                              ? 'en'
+                              : 'ru',
+                        },
+                        onSelectionChanged: _saving
+                            ? null
+                            : (v) => _patch(
+                                {'language': v.first},
+                                okMessage: v.first == 'en'
+                                    ? 'Language switched to English'
+                                    : 'Язык переключён на русский',
+                              ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      _s.t(
+                        'Применяется в интерфейсе, ответах ИИ-агента, событиях Outbox и ошибках календаря.',
+                        'Applied across UI, AI Agent drafts, Outbox events, and Calendar MCP responses.',
+                      ),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+
+              // 4. Часовой пояс
+              SectionCard(
+                icon: Icons.public,
+                title: _s.t('Часовой пояс', 'Timezone'),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final tz in commonTimezones.take(8))
+                          ChoiceChip(
+                            label: Text(tz),
+                            selected: st.timezone == tz,
+                            onSelected: _saving
+                                ? null
+                                : (_) {
+                                    _timezone.text = tz;
+                                    _patch(
+                                      {'timezone': tz},
+                                      okMessage: _s.t(
+                                        'Часовой пояс: $tz',
+                                        'Timezone updated: $tz',
+                                      ),
+                                    );
+                                  },
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    ResponsiveFieldAction(
+                      field: TextField(
+                        controller: _timezone,
+                        decoration: InputDecoration(
+                          labelText: _s.t('IANA-пояс', 'IANA timezone'),
+                        ),
+                      ),
+                      action: FilledButton(
                         onPressed: _saving
                             ? null
                             : () => _patch(
@@ -513,87 +626,90 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               ),
                         child: Text(_s.save),
                       ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 12),
-
-            // 5. Почтовые аккаунты
-            SectionCard(
-              icon: Icons.alternate_email,
-              title: _s.t('Почтовые аккаунты', 'Mail Accounts'),
-              trailing: FilledButton.tonal(
-                onPressed: widget.onOpenAccounts,
-                child: Text(_s.t('Управлять', 'Manage')),
-              ),
-              child: Text(
-                _s.t(
-                  'Подключено: ${activeAccounts.isNotEmpty ? activeAccounts.length : st.accountsTotal} · Активных: ${activeAccounts.isNotEmpty ? activeAccounts.where((a) => a.enabled).length : st.accountsEnabled}',
-                  'Connected: ${activeAccounts.isNotEmpty ? activeAccounts.length : st.accountsTotal} · Enabled: ${activeAccounts.isNotEmpty ? activeAccounts.where((a) => a.enabled).length : st.accountsEnabled}',
-                ),
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: scheme.onSurfaceVariant,
+                    ),
+                  ],
                 ),
               ),
-            ),
-            const SizedBox(height: 12),
+              const SizedBox(height: 12),
 
-            // 6. Синхронизация
-            SectionCard(
-              icon: Icons.sync,
-              title: _s.t('Синхронизация', 'Synchronization'),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [
-                      for (final sec in [60, 120, 300, 900, 3600])
-                        ChoiceChip(
-                          label: Text(
-                            sec >= 3600
-                                ? _s.t('1 ч', '1h')
-                                : _s.t('${sec ~/ 60} мин', '${sec ~/ 60}m'),
-                          ),
-                          selected: st.defaultSyncIntervalSeconds == sec,
-                          onSelected: _saving
-                              ? null
-                              : (_) {
-                                  _syncInterval.text = sec.toString();
-                                  _patch({
-                                    'sync': {'default_interval_seconds': sec},
-                                  });
-                                },
-                        ),
-                    ],
+              // 5. Почтовые аккаунты
+              SectionCard(
+                icon: Icons.alternate_email,
+                title: _s.t('Почтовые аккаунты', 'Mail Accounts'),
+                trailing: FilledButton.tonal(
+                  onPressed: widget.onOpenAccounts,
+                  child: Text(_s.t('Управлять', 'Manage')),
+                ),
+                child: Text(
+                  _s.t(
+                    'Подключено: ${activeAccounts.isNotEmpty ? activeAccounts.length : st.accountsTotal} · Активных: ${activeAccounts.isNotEmpty ? activeAccounts.where((a) => a.enabled).length : st.accountsEnabled}',
+                    'Connected: ${activeAccounts.isNotEmpty ? activeAccounts.length : st.accountsTotal} · Enabled: ${activeAccounts.isNotEmpty ? activeAccounts.where((a) => a.enabled).length : st.accountsEnabled}',
                   ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _syncInterval,
-                          keyboardType: TextInputType.number,
-                          decoration: InputDecoration(
-                            labelText: _s.t(
-                              'Интервал по умолчанию (30–86400 сек)',
-                              'Default interval (30–86400 sec)',
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+
+              // 6. Синхронизация
+              SectionCard(
+                icon: Icons.sync,
+                title: _s.t('Синхронизация', 'Synchronization'),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final sec in [60, 120, 300, 900, 3600])
+                          ChoiceChip(
+                            label: Text(
+                              sec >= 3600
+                                  ? _s.t('1 ч', '1h')
+                                  : _s.t('${sec ~/ 60} мин', '${sec ~/ 60}m'),
                             ),
+                            selected: st.defaultSyncIntervalSeconds == sec,
+                            onSelected: _saving
+                                ? null
+                                : (_) {
+                                    _syncInterval.text = sec.toString();
+                                    _patch({
+                                      'sync': {'default_interval_seconds': sec},
+                                    });
+                                  },
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    ResponsiveFieldAction(
+                      field: TextField(
+                        controller: _syncInterval,
+                        keyboardType: TextInputType.number,
+                        decoration: InputDecoration(
+                          labelText: _s.t(
+                            'Интервал по умолчанию (30–86400 сек)',
+                            'Default interval (30–86400 sec)',
                           ),
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      FilledButton(
+                      action: FilledButton(
                         onPressed: _saving
                             ? null
                             : () {
                                 final sec = int.tryParse(
                                   _syncInterval.text.trim(),
                                 );
-                                if (sec == null) return;
+                                if (sec == null || sec < 30 || sec > 86400) {
+                                  _toast(
+                                    _s.t(
+                                      'Укажите целое число от 30 до 86400 секунд',
+                                      'Enter a whole number between 30 and 86400 seconds',
+                                    ),
+                                  );
+                                  return;
+                                }
                                 _patch(
                                   {
                                     'sync': {'default_interval_seconds': sec},
@@ -606,17 +722,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               },
                         child: Text(_s.save),
                       ),
-                    ],
-                  ),
-                ],
+                    ),
+                  ],
+                ),
               ),
-            ),
-            const SizedBox(height: 12),
+              const SizedBox(height: 12),
 
-            // 7. AI-параметры
-            SectionCard(
-              icon: Icons.auto_awesome,
-              title: _s.t('AI-параметры', 'AI Preferences'),
+              // 7. AI-параметры
+              SectionCard(
+                key: _keyAi,
+                icon: Icons.auto_awesome,
+                title: _s.t('AI-параметры', 'AI Preferences'),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -665,39 +781,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ],
                   ),
                   const SizedBox(height: 12),
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _signature,
-                          minLines: 1,
-                          maxLines: 3,
-                          decoration: InputDecoration(
-                            labelText: _s.t(
-                              'Подпись к черновикам',
-                              'Reply signature',
-                            ),
-                            hintText: _s.t('С уважением, …', 'Best regards, …'),
-                          ),
+                  ResponsiveFieldAction(
+                    field: TextField(
+                      controller: _signature,
+                      minLines: 1,
+                      maxLines: 3,
+                      decoration: InputDecoration(
+                        labelText: _s.t(
+                          'Подпись к черновикам',
+                          'Reply signature',
                         ),
+                        hintText: _s.t('С уважением, …', 'Best regards, …'),
                       ),
-                      const SizedBox(width: 8),
-                      FilledButton(
-                        onPressed: _saving
-                            ? null
-                            : () => _patch(
-                                {
-                                  'ai': {'signature': _signature.text.trim()},
-                                },
-                                okMessage: _s.t(
-                                  'Подпись сохранена',
-                                  'Signature saved',
-                                ),
+                    ),
+                    action: FilledButton(
+                      onPressed: _saving
+                          ? null
+                          : () => _patch(
+                              {
+                                'ai': {'signature': _signature.text.trim()},
+                              },
+                              okMessage: _s.t(
+                                'Подпись сохранена',
+                                'Signature saved',
                               ),
-                        child: Text(_s.save),
-                      ),
-                    ],
+                            ),
+                      child: Text(_s.save),
+                    ),
                   ),
                 ],
               ),
@@ -773,6 +883,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
             // 9. Уведомления
             SectionCard(
+              key: _keyNotifications,
               icon: Icons.notifications_outlined,
               title: _s.t('Уведомления', 'Notifications'),
               child: Column(
@@ -837,45 +948,55 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           }),
                   ),
                   const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _quietStart,
-                          decoration: InputDecoration(
-                            labelText: _s.t('Начало (ЧЧ:ММ)', 'Start (HH:MM)'),
-                          ),
+                  ResponsiveFieldAction(
+                    field: ResponsiveFieldPair(
+                      first: TextField(
+                        controller: _quietStart,
+                        decoration: InputDecoration(
+                          labelText: _s.t('Начало (ЧЧ:ММ)', 'Start (HH:MM)'),
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: TextField(
-                          controller: _quietEnd,
-                          decoration: InputDecoration(
-                            labelText: _s.t('Конец (ЧЧ:ММ)', 'End (HH:MM)'),
-                          ),
+                      second: TextField(
+                        controller: _quietEnd,
+                        decoration: InputDecoration(
+                          labelText: _s.t('Конец (ЧЧ:ММ)', 'End (HH:MM)'),
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      FilledButton(
-                        onPressed: _saving
-                            ? null
-                            : () => _patch(
+                    ),
+                    action: FilledButton(
+                      onPressed: _saving
+                          ? null
+                          : () {
+                              final hhmmRe = RegExp(
+                                r'^([01]\d|2[0-3]):[0-5]\d$',
+                              );
+                              final start = _quietStart.text.trim();
+                              final end = _quietEnd.text.trim();
+                              if (!hhmmRe.hasMatch(start) ||
+                                  !hhmmRe.hasMatch(end)) {
+                                _toast(
+                                  _s.t(
+                                    'Укажите время в формате ЧЧ:ММ (например, 22:00)',
+                                    'Enter time in HH:MM format (e.g. 22:00)',
+                                  ),
+                                );
+                                return;
+                              }
+                              _patch(
                                 {
                                   'notifications': {
-                                    'quiet_hours_start': _quietStart.text
-                                        .trim(),
-                                    'quiet_hours_end': _quietEnd.text.trim(),
+                                    'quiet_hours_start': start,
+                                    'quiet_hours_end': end,
                                   },
                                 },
                                 okMessage: _s.t(
                                   'Тихие часы сохранены',
                                   'Quiet hours saved',
                                 ),
-                              ),
-                        child: Text(_s.save),
-                      ),
-                    ],
+                              );
+                            },
+                      child: Text(_s.save),
+                    ),
                   ),
                 ],
               ),
@@ -883,11 +1004,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
             const SizedBox(height: 12),
 
             // 10b. Telegram (изолированный микросервис)
-            _buildTelegramSection(theme),
+            TelegramSettingsSection(
+              key: _keyTelegram,
+              s: _s,
+              telegram: _telegram,
+              systemStatus: _systemStatus,
+              pendingToken: _pendingTgToken,
+              error: _tgError,
+              busy: _tgBusy,
+              onGenerateLink: _generateTelegramLink,
+              onUnlink: _unlinkTelegram,
+              onRefresh: _loadAux,
+              onToast: _toast,
+            ),
             const SizedBox(height: 12),
 
             // 11. Безопасность
             SectionCard(
+              key: _keySecurity,
               icon: Icons.shield_outlined,
               title: _s.t('Безопасность', 'Security'),
               child: Column(
@@ -971,10 +1105,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ],
                         ),
                         subtitle: Text(
-                          '${_s.t("Создана", "Created")}: ${fullDate(sess.createdAt)}\n${_s.t("Истекает", "Expires")}: ${fullDate(sess.expiresAt)}',
+                          '${_s.t("Создана", "Created")}: ${fullDate(sess.createdAt, isEn: _s.isEn)}\n${_s.t("Истекает", "Expires")}: ${fullDate(sess.expiresAt, isEn: _s.isEn)}',
                         ),
                         trailing: TextButton(
-                          onPressed: () => _revokeSession(sess),
+                          onPressed: _revokingSessionIds.contains(sess.id)
+                              ? null
+                              : () => _revokeSession(sess),
                           child: Text(_s.t('Отозвать', 'Revoke')),
                         ),
                       ),
@@ -1057,7 +1193,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'AI Secretary v0.5.0 · ${_s.t("Сервер", "Server")}: ${widget.api.baseUrl}',
+                    'AI Secretary v0.6.1 · ${_s.t("Сервер", "Server")}: ${widget.api.baseUrl}',
                     style: theme.textTheme.bodyMedium?.copyWith(
                       fontWeight: FontWeight.w600,
                     ),
@@ -1111,10 +1247,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ],
         ),
       ),
+    ),
     );
   }
 
   Future<void> _generateTelegramLink() async {
+    if (_tgBusy) return;
     setState(() {
       _tgBusy = true;
       _tgError = null;
@@ -1141,6 +1279,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _unlinkTelegram() async {
+    if (_tgBusy) return;
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -1182,178 +1321,5 @@ class _SettingsScreenState extends State<SettingsScreen> {
     } finally {
       if (mounted) setState(() => _tgBusy = false);
     }
-  }
-
-  Widget _buildTelegramSection(ThemeData theme) {
-    final tg = _telegram;
-    final configured = tg?.configured ?? false;
-    final linked = tg?.linked ?? false;
-    final svc = tg?.serviceStatus ?? _systemStatus['telegram'] ?? 'disabled';
-    final botName = (tg?.botUsername ?? '').isNotEmpty
-        ? '@${tg!.botUsername}'
-        : _s.t('не задан', 'not set');
-    final svcLabel = switch (svc) {
-      'ok' => _s.t('Сервис: активен', 'Service: active'),
-      'unavailable' => _s.t('Сервис: недоступен', 'Service: unavailable'),
-      _ => _s.t('Сервис: отключён', 'Service: disabled'),
-    };
-    final linkColors = statusColors(
-      context,
-      linked ? 'ok' : (configured ? 'warn' : 'neutral'),
-    );
-    final svcColors = statusColors(
-      context,
-      svc == 'ok' ? 'ok' : (svc == 'unavailable' ? 'error' : 'neutral'),
-    );
-    return SectionCard(
-      icon: Icons.send_outlined,
-      title: 'Telegram',
-      trailing: Pill(
-        label: linked
-            ? _s.t('Подключён', 'Linked')
-            : _s.t('Не подключён', 'Not linked'),
-        bg: linkColors.$1,
-        fg: linkColors.$2,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            children: [
-              Pill(label: svcLabel, bg: svcColors.$1, fg: svcColors.$2),
-              Chip(
-                avatar: const Icon(Icons.smart_toy_outlined, size: 16),
-                label: Text('${_s.t('Бот', 'Bot')}: $botName'),
-              ),
-            ],
-          ),
-          if (tg?.relinkRequired == true) ...[
-            const SizedBox(height: 8),
-            InlineAlert(
-              title: _s.t(
-                'Требуется перепривязка Telegram',
-                'Telegram re-link required',
-              ),
-              message: _s.t(
-                'Прежняя привязка отозвана после смены пароля или выхода со всех устройств.',
-                'Previous binding was revoked after password change or sign-out everywhere.',
-              ),
-            ),
-          ],
-          if (_tgError != null) ...[
-            const SizedBox(height: 8),
-            InlineAlert(message: _tgError!),
-          ],
-          const SizedBox(height: 8),
-          Text(
-            configured
-                ? _s.t(
-                    'Уведомления и команды в Telegram используют настройки выше (вкл/выкл, «Только срочные», тихие часы). Переписка с ботом не имеет сквозного шифрования — предпросмотр содержит адреса и текст ответа. Не включайте секреты в черновик. Прокси настраивается оператором на сервере.',
-                    'Telegram notifications follow your settings above (enabled, urgent only, quiet hours). Bot chats are not E2E encrypted — previews include addresses and the reply text. Keep secrets out of drafts. Proxy is configured by the operator on the server.',
-                  )
-                : _s.t(
-                    'Telegram-микросервис не настроен на сервере. Основное приложение, почта и календарь работают полностью независимо от Telegram.',
-                    'Telegram microservice is not configured on this server. Mail, calendar and this app work completely independently.',
-                  ),
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
-          ),
-          if (configured) ...[
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                FilledButton.icon(
-                  onPressed: _tgBusy ? null : _generateTelegramLink,
-                  icon: const Icon(Icons.link, size: 18),
-                  label: Text(
-                    linked
-                        ? _s.t('Перепривязать Telegram', 'Re-link Telegram')
-                        : _s.t('Подключить Telegram', 'Connect Telegram'),
-                  ),
-                ),
-                if (linked)
-                  OutlinedButton.icon(
-                    onPressed: _tgBusy ? null : _unlinkTelegram,
-                    icon: const Icon(Icons.link_off, size: 18),
-                    label: Text(_s.t('Отключить', 'Disconnect')),
-                  ),
-                OutlinedButton.icon(
-                  onPressed: _tgBusy ? null : _loadAux,
-                  icon: const Icon(Icons.refresh, size: 18),
-                  label: Text(_s.t('Обновить статус', 'Refresh status')),
-                ),
-              ],
-            ),
-          ],
-          if (_pendingTgToken != null) ...[
-            const SizedBox(height: 12),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: theme.colorScheme.surfaceContainerHighest.withValues(
-                  alpha: 0.45,
-                ),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: theme.colorScheme.outlineVariant),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    _s.t(
-                      'Одноразовый код привязки (действует 10 мин, не передавайте другим):',
-                      'One-time link code (valid 10 min, do not share):',
-                    ),
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  SelectableText(
-                    _pendingTgToken!.deepLink.isNotEmpty
-                        ? _pendingTgToken!.deepLink
-                        : '/start ${_pendingTgToken!.code}',
-                    style: const TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 13,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      OutlinedButton.icon(
-                        onPressed: () {
-                          final val = _pendingTgToken!.deepLink.isNotEmpty
-                              ? _pendingTgToken!.deepLink
-                              : '/start ${_pendingTgToken!.code}';
-                          Clipboard.setData(ClipboardData(text: val));
-                          _toast(
-                            _s.t('Ссылка/код скопированы', 'Link/code copied'),
-                          );
-                        },
-                        icon: const Icon(Icons.copy, size: 16),
-                        label: Text(
-                          _pendingTgToken!.deepLink.isNotEmpty
-                              ? _s.t('Скопировать ссылку', 'Copy link')
-                              : _s.t('Скопировать команду', 'Copy command'),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ],
-      ),
-    );
   }
 }

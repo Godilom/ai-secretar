@@ -46,6 +46,7 @@ class _EmailScreenState extends State<EmailScreen> {
   Timer? _poll;
   bool _applying = false;
   int? _editRevision;
+  int _loadSeq = 0;
   late final String _server = widget.api.storageScope;
   StreamSubscription<AppEvent>? _events;
 
@@ -102,8 +103,10 @@ class _EmailScreenState extends State<EmailScreen> {
   }
 
   Future<void> _load() async {
+    final seq = ++_loadSeq;
     try {
       final fetched = await widget.api.email(widget.uid);
+      if (!mounted || seq != _loadSeq) return;
       String? localDraft;
       if (_email == null && widget.login.isNotEmpty) {
         localDraft = await DraftStore.load(
@@ -113,7 +116,7 @@ class _EmailScreenState extends State<EmailScreen> {
           accountId: fetched.accountId,
         );
       }
-      if (localDraft == null && _email == null && mounted) {
+      if (localDraft == null && _email == null && mounted && seq == _loadSeq) {
         final legacy = await DraftStore.legacyDraft(
           widget.api.baseUrl,
           widget.login,
@@ -122,6 +125,7 @@ class _EmailScreenState extends State<EmailScreen> {
         );
         if (legacy != null &&
             mounted &&
+            seq == _loadSeq &&
             await _ask(
               _s.t('Восстановить старый черновик?', 'Recover previous draft?'),
               _s.t(
@@ -130,7 +134,8 @@ class _EmailScreenState extends State<EmailScreen> {
               ),
               _s.t('Восстановить', 'Recover'),
             ) &&
-            mounted) {
+            mounted &&
+            seq == _loadSeq) {
           await DraftStore.recoverLegacy(
             widget.api.baseUrl,
             _server,
@@ -142,16 +147,17 @@ class _EmailScreenState extends State<EmailScreen> {
           localDraft = legacy;
         }
       }
-      if (localDraft != null && _email == null) {
+      if (localDraft != null && _email == null && seq == _loadSeq) {
         _editRevision =
             await DraftStore.revision(_server, widget.login, fetched.uid) ??
             fetched.revision;
       }
+      if (!mounted || seq != _loadSeq) return;
       _apply(fetched, restoredLocalDraft: localDraft);
     } on ApiException catch (e) {
-      if (mounted) setState(() => _error = e.message);
+      if (mounted && seq == _loadSeq) setState(() => _error = e.message);
     } catch (_) {
-      if (mounted) {
+      if (mounted && seq == _loadSeq) {
         setState(
           () => _error = _s.t(
             "Не удалось прочитать защищённый черновик",
@@ -231,6 +237,7 @@ class _EmailScreenState extends State<EmailScreen> {
   }
 
   Future<bool> _run(Future<Email> Function() call) async {
+    if (_working) return false;
     setState(() => _working = true);
     try {
       _apply(await call());
@@ -293,6 +300,7 @@ class _EmailScreenState extends State<EmailScreen> {
   }
 
   Future<void> _saveDraftOnly() async {
+    if (_working) return;
     final e = _email;
     if (e == null || _draft.text.trim().isEmpty) return;
     if (!await _confirmDraftRevision(e) || !mounted) return;
@@ -317,6 +325,7 @@ class _EmailScreenState extends State<EmailScreen> {
   }
 
   Future<void> _send() async {
+    if (_working || _email == null) return;
     final e = _email!;
     if (_draftEdited && !await _confirmDraftRevision(e)) return;
     if (!mounted) return;
@@ -377,6 +386,7 @@ class _EmailScreenState extends State<EmailScreen> {
   }
 
   Future<void> _redraft() async {
+    if (_working) return;
     if (_draftEdited &&
         !await _ask(
           _s.t('Переписать черновик?', 'Regenerate draft?'),
@@ -397,13 +407,33 @@ class _EmailScreenState extends State<EmailScreen> {
   Future<void> _addToCalendar() async {
     final ok = await _run(() => widget.api.action(widget.uid, 'calendar'));
     if (!mounted || !ok) return;
-    _toast(_s.t('Добавлено в календарь', 'Added to calendar'));
+    final current = _email;
+    if (current?.calendarStatus == 'unknown') {
+      _toast(
+        _s.t(
+          'Исход записи в календарь не подтверждён — выполните сверку',
+          'Calendar write outcome unconfirmed — please verify',
+        ),
+      );
+      return;
+    }
+    if (current?.calendarEventId.isNotEmpty == true) {
+      _toast(_s.t('Добавлено в календарь', 'Added to calendar'));
+    } else {
+      _toast(
+        _s.t(
+          'Запрос на добавление в календарь поставлен в очередь',
+          'Calendar request queued',
+        ),
+      );
+    }
   }
 
   String? _sentCheckNote;
   String? _calReconcileNote;
 
   Future<void> _checkSentFolder() async {
+    if (_working || _email == null) return;
     final revision = _email!.revision;
     setState(() {
       _working = true;
@@ -437,6 +467,7 @@ class _EmailScreenState extends State<EmailScreen> {
   }
 
   Future<void> _reconcileCalendar(String action, {bool apply = false}) async {
+    if (_working || _email == null) return;
     final revision = _email!.revision;
     setState(() {
       _working = true;
@@ -488,6 +519,7 @@ class _EmailScreenState extends State<EmailScreen> {
   }
 
   Future<void> _reconcile(String resolution) async {
+    if (_working || _email == null) return;
     final revision = _email!.revision;
     final ok = await _ask(
       resolution == 'sent'
@@ -515,12 +547,16 @@ class _EmailScreenState extends State<EmailScreen> {
     final e = _email;
     return Scaffold(
       appBar: AppBar(
+        title: Text(
+          _s.t('Письмо', 'Message'),
+          overflow: TextOverflow.ellipsis,
+        ),
         actions: [
           if (e != null)
             IconButton(
               tooltip: _s.refresh,
               icon: const Icon(Icons.refresh, size: 20),
-              onPressed: _load,
+              onPressed: _working ? null : _load,
             ),
         ],
       ),
@@ -537,9 +573,10 @@ class _EmailScreenState extends State<EmailScreen> {
                     )
                   : const CircularProgressIndicator(),
             )
-          : ListView(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 28),
-              children: [
+          : CenteredContent(
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 28),
+                children: [
                 _header(e),
                 if (e.suspicious) ...[
                   const SizedBox(height: 12),
@@ -626,6 +663,7 @@ class _EmailScreenState extends State<EmailScreen> {
                 ],
               ],
             ),
+          ),
       bottomNavigationBar: e == null ? null : _actions(e),
     );
   }
@@ -687,7 +725,8 @@ class _EmailScreenState extends State<EmailScreen> {
                   Text(
                     [
                       senderAddress(e.from),
-                      if (e.receivedAt != null) fullDate(e.receivedAt),
+                      if (e.receivedAt != null)
+                        fullDate(e.receivedAt, isEn: _s.isEn),
                     ].join(' · '),
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: s.onSurfaceVariant,
@@ -815,6 +854,7 @@ class _EmailScreenState extends State<EmailScreen> {
   }
 
   Future<void> _download(EmailAttachment att) async {
+    if (_working) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -1034,7 +1074,7 @@ class _EmailScreenState extends State<EmailScreen> {
                           style: const TextStyle(fontWeight: FontWeight.w600),
                         ),
                         Text(
-                          '${dayTitle(start)}, ${hhmm(start)}'
+                          '${dayTitle(start, isEn: _s.isEn)}, ${hhmm(start)}'
                           '${end != null ? '–${hhmm(end)}' : ''}',
                           style: theme.textTheme.bodySmall,
                         ),
@@ -1082,8 +1122,10 @@ class _EmailScreenState extends State<EmailScreen> {
     return SectionCard(
       icon: Icons.edit_note,
       title: _s.t('Черновик ответа', 'Reply Draft'),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
+      trailing: Wrap(
+        spacing: 6,
+        runSpacing: 4,
+        crossAxisAlignment: WrapCrossAlignment.center,
         children: [
           if (_draftEdited || _restoredLocalDraft)
             Pill(
@@ -1091,13 +1133,11 @@ class _EmailScreenState extends State<EmailScreen> {
               bg: statusColors(context, 'pending').$1,
               fg: statusColors(context, 'pending').$2,
             ),
-          if (editable && _draftEdited && _draft.text.trim().isNotEmpty) ...[
-            const SizedBox(width: 6),
+          if (editable && _draftEdited && _draft.text.trim().isNotEmpty)
             TextButton(
               onPressed: _working ? null : _saveDraftOnly,
               child: Text(_s.save),
             ),
-          ],
         ],
       ),
       child: Column(

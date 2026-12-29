@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../api.dart';
+import '../features/auth/logout_flow.dart';
 import '../l10n.dart';
 import '../live.dart';
 import '../models.dart';
@@ -11,7 +12,7 @@ import '../ui.dart';
 import 'calendar_screen.dart';
 import 'email_screen.dart';
 
-enum _MailCategory { waiting, all, drafts, urgent, sent, spam }
+enum MailCategory { waiting, all, drafts, urgent, sent, spam }
 
 /// Входящие: категории, фильтр по аккаунту, поиск, индикаторы ИИ-анализа и живая лента.
 class EmailsScreen extends StatefulWidget {
@@ -24,7 +25,11 @@ class EmailsScreen extends StatefulWidget {
     this.settings,
     this.accounts = const [],
     this.live,
+    this.isActive = true,
+    this.requestedCategory,
+    this.categoryNonce = 0,
     this.onWaitingChanged,
+    this.onCountsChanged,
     this.onOpenCalendar,
     this.onOpenAccounts,
     this.onOpenSettings,
@@ -37,7 +42,16 @@ class EmailsScreen extends StatefulWidget {
   final UserSettings? settings;
   final List<MailAccount> accounts;
   final LiveUpdates? live;
+  final bool isActive;
+  final MailCategory? requestedCategory;
+  final int categoryNonce;
   final void Function(int waitingCount)? onWaitingChanged;
+  final void Function({
+    required int waiting,
+    required int urgent,
+    required int drafts,
+  })?
+  onCountsChanged;
   final VoidCallback? onOpenCalendar;
   final VoidCallback? onOpenAccounts;
   final VoidCallback? onOpenSettings;
@@ -54,9 +68,10 @@ class _EmailsScreenState extends State<EmailsScreen> {
   bool _hasMore = false;
   bool _loadingMore = false;
   bool _serverPage = false;
-  _MailCategory _category = _MailCategory.waiting;
+  MailCategory _category = MailCategory.waiting;
   int? _accountFilter;
   bool _loading = true;
+  bool _loggingOut = false;
   String? _error;
   Timer? _timer;
   Timer? _reloadSoon;
@@ -77,7 +92,9 @@ class _EmailsScreenState extends State<EmailsScreen> {
   void initState() {
     super.initState();
     _load();
-    _timer = Timer.periodic(const Duration(seconds: 60), (_) => _load());
+    _timer = Timer.periodic(const Duration(seconds: 60), (_) {
+      if (widget.isActive) _load();
+    });
     _events = _live.stream.listen(_onEvent);
     if (widget.live == null) {
       _ownedLive.start();
@@ -87,14 +104,16 @@ class _EmailsScreenState extends State<EmailsScreen> {
       onStateChange: (s) {
         final was = _foreground;
         _foreground = s == AppLifecycleState.resumed;
-        if (_foreground && !was) _load();
+        if (_foreground && !was && widget.isActive) _load();
       },
     );
 
     _notifications.onTap = _openUid;
-    _notifications.init().then((_) {
-      if (mounted) setState(() {});
-    });
+    if (widget.live == null) {
+      _notifications.init().then((_) {
+        if (mounted) setState(() {});
+      });
+    }
   }
 
   @override
@@ -144,12 +163,26 @@ class _EmailsScreenState extends State<EmailsScreen> {
   @override
   void didUpdateWidget(covariant EmailsScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.accounts == widget.accounts) return;
-    if (_accountFilter != null &&
-        !widget.accounts.any((a) => a.id == _accountFilter)) {
-      _accountFilter = null;
+    var shouldReload = false;
+    if (widget.requestedCategory != null &&
+        widget.categoryNonce != oldWidget.categoryNonce &&
+        _category != widget.requestedCategory) {
+      _category = widget.requestedCategory!;
+      _nextCursor = '';
+      _hasMore = false;
+      shouldReload = true;
     }
-    _load();
+    if (oldWidget.accounts != widget.accounts) {
+      if (_accountFilter != null &&
+          !widget.accounts.any((a) => a.id == _accountFilter)) {
+        _accountFilter = null;
+      }
+      shouldReload = true;
+    }
+    if (!oldWidget.isActive && widget.isActive) {
+      shouldReload = true;
+    }
+    if (shouldReload) _load();
   }
 
   int _request = 0;
@@ -165,15 +198,15 @@ class _EmailsScreenState extends State<EmailsScreen> {
   }
 
   String get _categoryParam => switch (_category) {
-    _MailCategory.waiting => 'waiting',
-    _MailCategory.all => 'all',
-    _MailCategory.drafts => 'drafts',
-    _MailCategory.urgent => 'urgent',
-    _MailCategory.sent => 'sent',
-    _MailCategory.spam => 'spam',
+    MailCategory.waiting => 'waiting',
+    MailCategory.all => 'all',
+    MailCategory.drafts => 'drafts',
+    MailCategory.urgent => 'urgent',
+    MailCategory.sent => 'sent',
+    MailCategory.spam => 'spam',
   };
 
-  void _selectCategory(_MailCategory next) {
+  void _selectCategory(MailCategory next) {
     if (_category == next) return;
     setState(() {
       _category = next;
@@ -202,7 +235,17 @@ class _EmailsScreenState extends State<EmailsScreen> {
       if (!mounted || request != _request) return;
       final waiting =
           counts?.waiting ?? page.items.where((e) => e.needsDecision).length;
+      final urgent =
+          counts?.urgent ??
+          page.items.where((e) => e.isUrgent && e.status != 'spam').length;
+      final drafts =
+          counts?.drafts ?? page.items.where((e) => e.hasDraft).length;
       widget.onWaitingChanged?.call(waiting);
+      widget.onCountsChanged?.call(
+        waiting: waiting,
+        urgent: urgent,
+        drafts: drafts,
+      );
       setState(() {
         _emails = page.items;
         _serverPage = page.counts != null;
@@ -282,72 +325,18 @@ class _EmailsScreenState extends State<EmailsScreen> {
   }
 
   Future<void> _confirmLogout() async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(_s.t('Выйти?', 'Sign out?')),
-        content: Text(
-          _s.t(
-            'Ты вошёл как ${widget.login}.',
-            'Signed in as ${widget.login}.',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: Text(_s.cancel),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: Text(_s.logout),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !mounted) return;
-    await _performLogout();
-  }
-
-  Future<void> _performLogout() async {
-    final err = await widget.onLogout();
-    if (err == null || !mounted) return;
-    final choice = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(
-          _s.t(
-            'Выход не подтверждён сервером',
-            'Logout not confirmed by server',
-          ),
-        ),
-        content: Text(
-          _s.t(
-            'Не удалось отозвать сессию на сервере: $err\n\nСессия на сервере может оставаться активной.',
-            'Failed to revoke session on server: $err\n\nYour server session may still remain active.',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, 'cancel'),
-            child: Text(_s.t('Остаться', 'Stay')),
-          ),
-          if (widget.onForceLocalLogout != null)
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'local'),
-              child: Text(_s.t('Очистить только здесь', 'Clear locally only')),
-            ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, 'retry'),
-            child: Text(_s.t('Повторить выход', 'Retry logout')),
-          ),
-        ],
-      ),
-    );
-    if (!mounted) return;
-    if (choice == 'retry') {
-      await _performLogout();
-    } else if (choice == 'local') {
-      await widget.onForceLocalLogout?.call();
+    if (_loggingOut) return;
+    _loggingOut = true;
+    try {
+      await confirmAndLogout(
+        context: context,
+        s: _s,
+        login: widget.login,
+        onLogout: widget.onLogout,
+        onForceLocalLogout: widget.onForceLocalLogout,
+      );
+    } finally {
+      _loggingOut = false;
     }
   }
 
@@ -357,20 +346,20 @@ class _EmailsScreenState extends State<EmailsScreen> {
     return _emails.where((e) {
       if (_accountFilter != null && e.accountId != _accountFilter) return false;
       final catMatch = switch (_category) {
-        _MailCategory.waiting => e.needsDecision || e.busy,
-        _MailCategory.all => true,
-        _MailCategory.drafts => const {
+        MailCategory.waiting => e.needsDecision || e.busy,
+        MailCategory.all => true,
+        MailCategory.drafts => const {
           'drafting',
           'draft_ready',
           'draft_failed',
         }.contains(e.status),
-        _MailCategory.urgent => e.isUrgent && e.status != 'spam',
-        _MailCategory.sent => const {
+        MailCategory.urgent => e.isUrgent && e.status != 'spam',
+        MailCategory.sent => const {
           'sent',
           'sending',
           'send_unknown',
         }.contains(e.status),
-        _MailCategory.spam => e.status == 'spam',
+        MailCategory.spam => e.status == 'spam',
       };
       if (!catMatch) return false;
       if (q.isEmpty) return true;
@@ -389,7 +378,7 @@ class _EmailsScreenState extends State<EmailsScreen> {
     final urgent = _serverCounts?.urgent ?? 0;
     final shown = _serverCounts != null && _serverPage ? _emails : _shown;
     final activeAccounts = widget.accounts.where((a) => !a.archived).toList();
-    final wide = MediaQuery.sizeOf(context).width >= 840;
+    final hasRail = MediaQuery.sizeOf(context).width >= AppBreakpoints.medium;
 
     return Scaffold(
       appBar: AppBar(
@@ -442,7 +431,7 @@ class _EmailsScreenState extends State<EmailsScreen> {
                 ),
               ),
             ),
-          if (!wide)
+          if (!hasRail)
             IconButton(
               tooltip: '${_s.logout} (${widget.login})',
               icon: const Icon(Icons.logout),
@@ -451,147 +440,150 @@ class _EmailsScreenState extends State<EmailsScreen> {
           const SizedBox(width: 4),
         ],
       ),
-      body: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-            child: TextField(
-              controller: _search,
-              onChanged: _searchChanged,
-              decoration: InputDecoration(
-                hintText: _s.t('Поиск по письмам', 'Search emails'),
-                prefixIcon: const Icon(Icons.search, size: 20),
-                isDense: true,
-                suffixIcon: _search.text.isEmpty
-                    ? null
-                    : IconButton(
-                        tooltip: _s.t('Очистить', 'Clear'),
-                        icon: const Icon(Icons.close, size: 18),
-                        onPressed: () {
-                          _search.clear();
-                          _searchChanged('');
-                        },
-                      ),
-              ),
-            ),
-          ),
-          SizedBox(
-            height: 40,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-              children: [
-                ChoiceChip(
-                  label: Text('${_s.t("Ждут решения", "Waiting")} ($waiting)'),
-                  selected: _category == _MailCategory.waiting,
-                  onSelected: (_) => _selectCategory(_MailCategory.waiting),
-                ),
-                const SizedBox(width: 8),
-                ChoiceChip(
-                  label: Text(
-                    _serverCounts != null
-                        ? '${_s.t("Все", "All")} (${_serverCounts!.all})'
-                        : _s.t('Все', 'All'),
-                  ),
-                  selected: _category == _MailCategory.all,
-                  onSelected: (_) => _selectCategory(_MailCategory.all),
-                ),
-                const SizedBox(width: 8),
-                ChoiceChip(
-                  label: Text(
-                    drafts > 0
-                        ? '${_s.t("Черновики", "Drafts")} ($drafts)'
-                        : _s.t('Черновики', 'Drafts'),
-                  ),
-                  selected: _category == _MailCategory.drafts,
-                  onSelected: (_) => _selectCategory(_MailCategory.drafts),
-                ),
-                const SizedBox(width: 8),
-                ChoiceChip(
-                  label: Text(
-                    urgent > 0
-                        ? '${_s.t("Срочные", "Urgent")} ($urgent)'
-                        : _s.t('Срочные', 'Urgent'),
-                  ),
-                  selected: _category == _MailCategory.urgent,
-                  onSelected: (_) => _selectCategory(_MailCategory.urgent),
-                ),
-                const SizedBox(width: 8),
-                ChoiceChip(
-                  label: Text(_s.t('Отправленные', 'Sent')),
-                  selected: _category == _MailCategory.sent,
-                  onSelected: (_) => _selectCategory(_MailCategory.sent),
-                ),
-                const SizedBox(width: 8),
-                ChoiceChip(
-                  label: Text(_s.t('Спам', 'Spam')),
-                  selected: _category == _MailCategory.spam,
-                  onSelected: (_) => _selectCategory(_MailCategory.spam),
-                ),
-              ],
-            ),
-          ),
-          if (_error != null)
+      body: CenteredContent(
+        child: Column(
+          children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-              child: InlineAlert(
-                message: _error!,
-                actionLabel: _s.retry,
-                onAction: _load,
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: TextField(
+                controller: _search,
+                onChanged: _searchChanged,
+                decoration: InputDecoration(
+                  hintText: _s.t('Поиск по письмам', 'Search emails'),
+                  prefixIcon: const Icon(Icons.search, size: 20),
+                  isDense: true,
+                  suffixIcon: _search.text.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: _s.t('Очистить', 'Clear'),
+                          icon: const Icon(Icons.close, size: 18),
+                          onPressed: () {
+                            _search.clear();
+                            _searchChanged('');
+                          },
+                        ),
+                ),
               ),
             ),
-          Expanded(
-            child: _loading
-                ? const SkeletonList()
-                : RefreshIndicator(
-                    onRefresh: _load,
-                    child: shown.isEmpty
-                        ? ListView(children: [_empty()])
-                        : ListView.separated(
-                            padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
-                            itemCount: shown.length + (_hasMore ? 1 : 0),
-                            separatorBuilder: (_, _) =>
-                                const SizedBox(height: 8),
-                            itemBuilder: (_, i) {
-                              if (i == shown.length) {
-                                return Center(
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      vertical: 8,
-                                    ),
-                                    child: OutlinedButton.icon(
-                                      onPressed: _loadingMore
-                                          ? null
-                                          : _loadMore,
-                                      icon: _loadingMore
-                                          ? const SizedBox(
-                                              width: 14,
-                                              height: 14,
-                                              child: CircularProgressIndicator(
-                                                strokeWidth: 2,
-                                              ),
-                                            )
-                                          : const Icon(Icons.expand_more),
-                                      label: Text(
-                                        _s.t('Загрузить ещё', 'Load more'),
+            SizedBox(
+              height: 44,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                children: [
+                  ChoiceChip(
+                    label: Text('${_s.t("Ждут решения", "Waiting")} ($waiting)'),
+                    selected: _category == MailCategory.waiting,
+                    onSelected: (_) => _selectCategory(MailCategory.waiting),
+                  ),
+                  const SizedBox(width: 8),
+                  ChoiceChip(
+                    label: Text(
+                      _serverCounts != null
+                          ? '${_s.t("Все", "All")} (${_serverCounts!.all})'
+                          : _s.t('Все', 'All'),
+                    ),
+                    selected: _category == MailCategory.all,
+                    onSelected: (_) => _selectCategory(MailCategory.all),
+                  ),
+                  const SizedBox(width: 8),
+                  ChoiceChip(
+                    label: Text(
+                      drafts > 0
+                          ? '${_s.t("Черновики", "Drafts")} ($drafts)'
+                          : _s.t('Черновики', 'Drafts'),
+                    ),
+                    selected: _category == MailCategory.drafts,
+                    onSelected: (_) => _selectCategory(MailCategory.drafts),
+                  ),
+                  const SizedBox(width: 8),
+                  ChoiceChip(
+                    label: Text(
+                      urgent > 0
+                          ? '${_s.t("Срочные", "Urgent")} ($urgent)'
+                          : _s.t('Срочные', 'Urgent'),
+                    ),
+                    selected: _category == MailCategory.urgent,
+                    onSelected: (_) => _selectCategory(MailCategory.urgent),
+                  ),
+                  const SizedBox(width: 8),
+                  ChoiceChip(
+                    label: Text(_s.t('Отправленные', 'Sent')),
+                    selected: _category == MailCategory.sent,
+                    onSelected: (_) => _selectCategory(MailCategory.sent),
+                  ),
+                  const SizedBox(width: 8),
+                  ChoiceChip(
+                    label: Text(_s.t('Спам', 'Spam')),
+                    selected: _category == MailCategory.spam,
+                    onSelected: (_) => _selectCategory(MailCategory.spam),
+                  ),
+                ],
+              ),
+            ),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: InlineAlert(
+                  message: _error!,
+                  actionLabel: _s.retry,
+                  onAction: _load,
+                ),
+              ),
+            Expanded(
+              child: _loading
+                  ? const SkeletonList()
+                  : RefreshIndicator(
+                      onRefresh: _load,
+                      child: shown.isEmpty
+                          ? ListView(children: [_empty()])
+                          : ListView.separated(
+                              padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                              itemCount: shown.length + (_hasMore ? 1 : 0),
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(height: 8),
+                              itemBuilder: (_, i) {
+                                if (i == shown.length) {
+                                  return Center(
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        vertical: 8,
+                                      ),
+                                      child: OutlinedButton.icon(
+                                        onPressed: _loadingMore
+                                            ? null
+                                            : _loadMore,
+                                        icon: _loadingMore
+                                            ? const SizedBox(
+                                                width: 14,
+                                                height: 14,
+                                                child:
+                                                    CircularProgressIndicator(
+                                                      strokeWidth: 2,
+                                                    ),
+                                              )
+                                            : const Icon(Icons.expand_more),
+                                        label: Text(
+                                          _s.t('Загрузить ещё', 'Load more'),
+                                        ),
                                       ),
                                     ),
-                                  ),
+                                  );
+                                }
+                                return _EmailCard(
+                                  email: shown[i],
+                                  accountLabel: activeAccounts.length > 1
+                                      ? _accountLabel(shown[i].accountId)
+                                      : '',
+                                  isEn: _s.isEn,
+                                  onTap: () => _open(shown[i]),
                                 );
-                              }
-                              return _EmailCard(
-                                email: shown[i],
-                                accountLabel: activeAccounts.length > 1
-                                    ? _accountLabel(shown[i].accountId)
-                                    : '',
-                                isEn: _s.isEn,
-                                onTap: () => _open(shown[i]),
-                              );
-                            },
-                          ),
-                  ),
-          ),
-        ],
+                              },
+                            ),
+                    ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -602,9 +594,16 @@ class _EmailsScreenState extends State<EmailsScreen> {
         icon: Icons.search_off,
         title: _s.t('Ничего не нашлось', 'No matching emails'),
         subtitle: _s.t('Попробуйте другой запрос', 'Try a different query'),
+        action: TextButton(
+          onPressed: () {
+            _search.clear();
+            _searchChanged('');
+          },
+          child: Text(_s.t('Сбросить поиск', 'Clear search')),
+        ),
       );
     }
-    if (_category == _MailCategory.waiting) {
+    if (_category == MailCategory.waiting) {
       return EmptyState(
         icon: Icons.task_alt,
         title: _s.t('Ничего не висит, всё разобрано', 'All caught up'),
@@ -612,23 +611,34 @@ class _EmailsScreenState extends State<EmailsScreen> {
           'Новые письма появятся здесь сами',
           'Incoming emails will appear here automatically',
         ),
-        action: _emails.isEmpty
-            ? (widget.onOpenAccounts != null && widget.accounts.isEmpty
-                  ? FilledButton.tonalIcon(
-                      onPressed: widget.onOpenAccounts,
-                      icon: const Icon(Icons.add, size: 18),
-                      label: Text(
-                        _s.t(
-                          'Подключить почтовый аккаунт',
-                          'Connect mail account',
-                        ),
-                      ),
-                    )
-                  : null)
-            : TextButton(
-                onPressed: () => _selectCategory(_MailCategory.all),
+        action: Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          alignment: WrapAlignment.center,
+          children: [
+            if (_emails.isEmpty &&
+                widget.onOpenAccounts != null &&
+                widget.accounts.isEmpty)
+              FilledButton.tonalIcon(
+                onPressed: widget.onOpenAccounts,
+                icon: const Icon(Icons.add, size: 18),
+                label: Text(
+                  _s.t('Подключить почтовый аккаунт', 'Connect mail account'),
+                ),
+              ),
+            if (_emails.isNotEmpty || (_serverCounts?.all ?? 0) > 0)
+              TextButton(
+                onPressed: () => _selectCategory(MailCategory.all),
                 child: Text(_s.t('Показать все письма', 'Show all emails')),
               ),
+            if (widget.onOpenSettings != null && widget.accounts.isEmpty)
+              OutlinedButton.icon(
+                onPressed: widget.onOpenSettings,
+                icon: const Icon(Icons.settings_outlined, size: 18),
+                label: Text(_s.navSettings),
+              ),
+          ],
+        ),
       );
     }
     return EmptyState(
@@ -694,7 +704,7 @@ class _EmailCard extends StatelessWidget {
                         ),
                         const SizedBox(width: 8),
                         Text(
-                          shortDate(e.receivedAt),
+                          shortDate(e.receivedAt, isEn: isEn),
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: s.onSurfaceVariant,
                           ),

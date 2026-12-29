@@ -3,10 +3,12 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../api.dart';
+import '../features/auth/logout_flow.dart';
 import '../l10n.dart';
 import '../live.dart';
 import '../models.dart';
 import '../notifications.dart';
+import '../widgets/workspace/adaptive_navigation.dart';
 import 'accounts_screen.dart';
 import 'calendar_screen.dart';
 import 'emails_screen.dart';
@@ -15,9 +17,10 @@ import 'onboarding_screen.dart';
 import 'settings_screen.dart';
 
 /// Adaptive workspace shell:
-/// - Desktop/Web (>= 840px): persistent left sidebar rail + spacious workspace
-/// - Mobile/Compact (< 840px): clean bottom NavigationBar with 5 destinations
-/// Coordinates shared LiveUpdates, Settings, MailAccounts, and Onboarding state.
+/// - Desktop (>= 1040px): extended left sidebar rail + spacious workspace
+/// - Tablet (720–1039px): compact left NavigationRail
+/// - Mobile (< 720px): bottom NavigationBar with 5 destinations
+/// Coordinates shared LiveUpdates, Settings, MailAccounts, tab lifecycle, and Onboarding state.
 class WorkspaceShell extends StatefulWidget {
   const WorkspaceShell({
     super.key,
@@ -45,10 +48,15 @@ class WorkspaceShell extends StatefulWidget {
 class _WorkspaceShellState extends State<WorkspaceShell> {
   int _tab = 0;
   int _waitingCount = 0;
+  int _urgentCount = 0;
+  int _draftsCount = 0;
   int _activeJobsCount = 0;
   int _deadJobsCount = 0;
+  MailCategory? _requestedCategory;
+  int _categoryNonce = 0;
   List<MailAccount> _accounts = const [];
   bool _showOnboarding = false;
+  bool _loggingOut = false;
 
   late final LiveUpdates _live = LiveUpdates(widget.api, login: widget.login);
   Timer? _refreshTimer;
@@ -110,74 +118,49 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
   }
 
   Future<void> _confirmLogout() async {
-    final s = S.fromLanguage(widget.settings.language);
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(s.t('Выйти?', 'Sign out?')),
-        content: Text(
-          s.t('Ты вошёл как ${widget.login}.', 'Signed in as ${widget.login}.'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: Text(s.cancel),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: Text(s.logout),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !mounted) return;
-    await _performLogout();
+    if (_loggingOut) return;
+    _loggingOut = true;
+    try {
+      final s = S.fromLanguage(widget.settings.language);
+      await confirmAndLogout(
+        context: context,
+        s: s,
+        login: widget.login,
+        onLogout: widget.onLogout,
+        onForceLocalLogout: widget.onForceLocalLogout,
+      );
+    } finally {
+      _loggingOut = false;
+    }
   }
 
-  Future<void> _performLogout() async {
+  Future<void> _handleLogoutAll() async {
+    if (_loggingOut) return;
     final s = S.fromLanguage(widget.settings.language);
-    final err = await widget.onLogout();
-    if (err == null || !mounted) return;
-    final choice = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(
-          s.t(
-            'Выход не подтверждён сервером',
-            'Logout not confirmed by server',
-          ),
-        ),
-        content: Text(
-          s.t(
-            'Не удалось отозвать сессию на сервере: $err\n\nСессия на сервере может оставаться активной.',
-            'Failed to revoke session on server: $err\n\nYour server session may still remain active.',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, 'cancel'),
-            child: Text(s.t('Остаться', 'Stay')),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, 'local'),
-            child: Text(s.t('Очистить только здесь', 'Clear locally only')),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, 'retry'),
-            child: Text(s.t('Повторить выход', 'Retry logout')),
-          ),
-        ],
-      ),
-    );
-    if (!mounted) return;
-    if (choice == 'retry') {
-      await _performLogout();
-    } else if (choice == 'local') {
+    final confirmed = await confirmLogoutAll(context: context, s: s);
+    if (!confirmed || !mounted) return;
+    _loggingOut = true;
+    try {
+      await widget.api.logoutAll();
       await widget.onForceLocalLogout();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(e.message)));
+    } finally {
+      _loggingOut = false;
     }
   }
 
   void _openOnboarding() => setState(() => _showOnboarding = true);
+
+  void _jumpToMailCategory(MailCategory category) {
+    setState(() {
+      _requestedCategory = category;
+      _categoryNonce++;
+      _tab = 0;
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -192,12 +175,13 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
           _bootstrap();
           _refreshBadges();
         },
+        onClose: widget.settings.onboardingCompleted
+            ? () => setState(() => _showOnboarding = false)
+            : null,
       );
     }
 
     final s = S.fromLanguage(widget.settings.language);
-    final wide = MediaQuery.sizeOf(context).width >= 840;
-    final scheme = Theme.of(context).colorScheme;
 
     final pages = [
       EmailsScreen(
@@ -206,8 +190,27 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         settings: widget.settings,
         accounts: _accounts,
         live: _live,
+        isActive: _tab == 0,
+        requestedCategory: _requestedCategory,
+        categoryNonce: _categoryNonce,
         onWaitingChanged: (n) {
           if (mounted && _waitingCount != n) setState(() => _waitingCount = n);
+        },
+        onCountsChanged: ({
+          required int waiting,
+          required int urgent,
+          required int drafts,
+        }) {
+          if (mounted &&
+              (_waitingCount != waiting ||
+                  _urgentCount != urgent ||
+                  _draftsCount != drafts)) {
+            setState(() {
+              _waitingCount = waiting;
+              _urgentCount = urgent;
+              _draftsCount = drafts;
+            });
+          }
         },
         onLogout: widget.onLogout,
         onForceLocalLogout: widget.onForceLocalLogout,
@@ -215,11 +218,23 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         onOpenAccounts: () => setState(() => _tab = 2),
         onOpenSettings: () => setState(() => _tab = 4),
       ),
-      CalendarScreen(api: widget.api, settings: widget.settings, live: _live),
+      CalendarScreen(
+        api: widget.api,
+        settings: widget.settings,
+        live: _live,
+        isActive: _tab == 1,
+        waitingCount: _waitingCount,
+        urgentCount: _urgentCount,
+        draftsCount: _draftsCount,
+        onOpenInbox: () => _jumpToMailCategory(MailCategory.waiting),
+        onOpenUrgent: () => _jumpToMailCategory(MailCategory.urgent),
+        onOpenDrafts: () => _jumpToMailCategory(MailCategory.drafts),
+      ),
       AccountsScreen(
         login: widget.login,
         api: widget.api,
         settings: widget.settings,
+        isActive: _tab == 2,
         onAccountsChanged: (list) {
           if (mounted) setState(() => _accounts = list);
         },
@@ -228,6 +243,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         api: widget.api,
         settings: widget.settings,
         live: _live,
+        isActive: _tab == 3,
         onCountsChanged: (active, dead) {
           if (mounted &&
               (_activeJobsCount != active || _deadJobsCount != dead)) {
@@ -243,241 +259,27 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         login: widget.login,
         settings: widget.settings,
         accounts: _accounts,
+        isActive: _tab == 4,
         onSettingsChanged: widget.onSettingsChanged,
         onOpenAccounts: () => setState(() => _tab = 2),
         onOpenOnboarding: _openOnboarding,
         onLogout: _confirmLogout,
-        onLogoutAll: () async {
-          try {
-            await widget.api.logoutAll();
-            await widget.onForceLocalLogout();
-          } on ApiException catch (e) {
-            if (!context.mounted) return;
-            ScaffoldMessenger.of(context)
-                .showSnackBar(SnackBar(content: Text(e.message)));
-          }
-        },
+        onLogoutAll: _handleLogoutAll,
         onTokenUpdated: widget.onTokenUpdated,
       ),
     ];
 
-    Widget badgeIcon(IconData icon, int count, {bool error = false}) {
-      if (count <= 0) return Icon(icon);
-      return Badge.count(
-        count: count,
-        backgroundColor: error ? scheme.error : scheme.primary,
-        child: Icon(icon),
-      );
-    }
-
-    if (wide) {
-      return Scaffold(
-        body: Row(
-          children: [
-            Container(
-              width: 220,
-              decoration: BoxDecoration(
-                color: scheme.surfaceContainerLow,
-                border: Border(right: BorderSide(color: scheme.outlineVariant)),
-              ),
-              child: SafeArea(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 16, 16, 14),
-                      child: Row(
-                        children: [
-                          Container(
-                            width: 30,
-                            height: 30,
-                            decoration: BoxDecoration(
-                              color: scheme.primary,
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            child: Icon(
-                              Icons.auto_awesome,
-                              size: 16,
-                              color: scheme.onPrimary,
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(
-                              s.appTitle,
-                              style: Theme.of(context).textTheme.titleSmall
-                                  ?.copyWith(fontWeight: FontWeight.w800),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const Divider(height: 1),
-                    Expanded(
-                      child: NavigationRail(
-                        extended: true,
-                        selectedIndex: _tab,
-                        onDestinationSelected: (i) => setState(() => _tab = i),
-                        destinations: [
-                          NavigationRailDestination(
-                            icon: badgeIcon(
-                              Icons.inbox_outlined,
-                              _waitingCount,
-                            ),
-                            selectedIcon: badgeIcon(Icons.inbox, _waitingCount),
-                            label: Text(s.navInbox),
-                          ),
-                          NavigationRailDestination(
-                            icon: const Icon(Icons.calendar_month_outlined),
-                            selectedIcon: const Icon(Icons.calendar_month),
-                            label: Text(s.navCalendar),
-                          ),
-                          NavigationRailDestination(
-                            icon: const Icon(Icons.alternate_email),
-                            selectedIcon: const Icon(Icons.alternate_email),
-                            label: Text(s.navAccounts),
-                          ),
-                          NavigationRailDestination(
-                            icon: badgeIcon(
-                              Icons.work_history_outlined,
-                              _deadJobsCount > 0
-                                  ? _deadJobsCount
-                                  : _activeJobsCount,
-                              error: _deadJobsCount > 0,
-                            ),
-                            selectedIcon: badgeIcon(
-                              Icons.work_history,
-                              _deadJobsCount > 0
-                                  ? _deadJobsCount
-                                  : _activeJobsCount,
-                              error: _deadJobsCount > 0,
-                            ),
-                            label: Text(s.navJobs),
-                          ),
-                          NavigationRailDestination(
-                            icon: const Icon(Icons.settings_outlined),
-                            selectedIcon: const Icon(Icons.settings),
-                            label: Text(s.navSettings),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const Divider(height: 1),
-                    Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Row(
-                        children: [
-                          CircleAvatar(
-                            radius: 16,
-                            backgroundColor: scheme.primary.withValues(
-                              alpha: 0.14,
-                            ),
-                            child: Text(
-                              (widget.settings.displayName.isNotEmpty
-                                      ? widget.settings.displayName
-                                      : widget.login)
-                                  .characters
-                                  .first
-                                  .toUpperCase(),
-                              style: TextStyle(
-                                color: scheme.primary,
-                                fontWeight: FontWeight.w700,
-                                fontSize: 13,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  widget.settings.displayName.isNotEmpty
-                                      ? widget.settings.displayName
-                                      : widget.login,
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.w600,
-                                    fontSize: 13,
-                                  ),
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                                Text(
-                                  widget.settings.timezone,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: scheme.onSurfaceVariant,
-                                  ),
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ],
-                            ),
-                          ),
-                          IconButton(
-                            tooltip: '${s.logout} (${widget.login})',
-                            icon: const Icon(Icons.logout, size: 18),
-                            onPressed: _confirmLogout,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            Expanded(
-              child: IndexedStack(index: _tab, children: pages),
-            ),
-          ],
-        ),
-      );
-    }
-
-    return Scaffold(
-      body: IndexedStack(index: _tab, children: pages),
-      bottomNavigationBar: Container(
-        decoration: BoxDecoration(
-          border: Border(top: BorderSide(color: scheme.outlineVariant)),
-        ),
-        child: NavigationBar(
-          selectedIndex: _tab,
-          onDestinationSelected: (i) => setState(() => _tab = i),
-          destinations: [
-            NavigationDestination(
-              icon: badgeIcon(Icons.inbox_outlined, _waitingCount),
-              selectedIcon: badgeIcon(Icons.inbox, _waitingCount),
-              label: s.navInbox,
-            ),
-            NavigationDestination(
-              icon: const Icon(Icons.calendar_month_outlined),
-              selectedIcon: const Icon(Icons.calendar_month),
-              label: s.navCalendar,
-            ),
-            NavigationDestination(
-              icon: const Icon(Icons.alternate_email),
-              label: s.navAccounts,
-            ),
-            NavigationDestination(
-              icon: badgeIcon(
-                Icons.work_history_outlined,
-                _deadJobsCount > 0 ? _deadJobsCount : _activeJobsCount,
-                error: _deadJobsCount > 0,
-              ),
-              selectedIcon: badgeIcon(
-                Icons.work_history,
-                _deadJobsCount > 0 ? _deadJobsCount : _activeJobsCount,
-                error: _deadJobsCount > 0,
-              ),
-              label: s.navJobs,
-            ),
-            NavigationDestination(
-              icon: const Icon(Icons.settings_outlined),
-              selectedIcon: const Icon(Icons.settings),
-              label: s.navSettings,
-            ),
-          ],
-        ),
-      ),
+    return AdaptiveWorkspaceScaffold(
+      selectedIndex: _tab,
+      onSelectIndex: (i) => setState(() => _tab = i),
+      pages: pages,
+      s: s,
+      login: widget.login,
+      settings: widget.settings,
+      waitingCount: _waitingCount,
+      activeJobsCount: _activeJobsCount,
+      deadJobsCount: _deadJobsCount,
+      onLogout: _confirmLogout,
     );
   }
 }

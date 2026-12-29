@@ -7,20 +7,35 @@ import '../l10n.dart';
 import '../live.dart';
 import '../models.dart';
 import '../ui.dart';
+import '../widgets/workspace/today_summary_card.dart';
 
-/// Полный интерактивный календарь: просмотр по дням, диапазон 7/14/30 дней,
-/// создание, редактирование, удаление, проверка конфликтов и свободные слоты.
+/// Полный интерактивный календарь: сводка «Сегодня», просмотр по дням,
+/// диапазон 1/7/14/30 дней, создание, редактирование, удаление, проверка конфликтов и свободные слоты.
 class CalendarScreen extends StatefulWidget {
   const CalendarScreen({
     super.key,
     required this.api,
     this.settings,
     this.live,
+    this.isActive = true,
+    this.waitingCount = 0,
+    this.urgentCount = 0,
+    this.draftsCount = 0,
+    this.onOpenInbox,
+    this.onOpenUrgent,
+    this.onOpenDrafts,
   });
 
   final ApiClient api;
   final UserSettings? settings;
   final LiveUpdates? live;
+  final bool isActive;
+  final int waitingCount;
+  final int urgentCount;
+  final int draftsCount;
+  final VoidCallback? onOpenInbox;
+  final VoidCallback? onOpenUrgent;
+  final VoidCallback? onOpenDrafts;
 
   @override
   State<CalendarScreen> createState() => _CalendarScreenState();
@@ -31,6 +46,9 @@ class _CalendarScreenState extends State<CalendarScreen> {
   List<CalendarUnknownOp> _unknownOps = const [];
   String? _error;
   int _rangeDays = 7;
+  int _request = 0;
+  final Set<int> _busyOpIds = {};
+  final Set<String> _busyEventIds = {};
   final _search = TextEditingController();
   StreamSubscription<AppEvent>? _liveSub;
 
@@ -41,6 +59,14 @@ class _CalendarScreenState extends State<CalendarScreen> {
     _liveSub = widget.live?.stream.listen((e) {
       if (e.type.startsWith('calendar.') || e.type == 'resync') _load();
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant CalendarScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.isActive && widget.isActive) {
+      _load();
+    }
   }
 
   @override
@@ -56,16 +82,21 @@ class _CalendarScreenState extends State<CalendarScreen> {
       '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
 
   Future<void> _load() async {
+    final request = ++_request;
     try {
       final now = DateTime.now();
       final events = _rangeDays == 7
           ? await widget.api.calendar()
           : await widget.api.calendar(
               from: _isoDate(now),
-              to: _isoDate(now.add(Duration(days: _rangeDays))),
+              to: _isoDate(
+                _rangeDays == 1
+                    ? now
+                    : now.add(Duration(days: _rangeDays)),
+              ),
             );
       final unknownOps = await widget.api.unknownCalendarOps();
-      if (mounted) {
+      if (mounted && request == _request) {
         setState(() {
           _events = events;
           _unknownOps = unknownOps;
@@ -73,7 +104,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
         });
       }
     } on ApiException catch (e) {
-      if (mounted) setState(() => _error = e.message);
+      if (mounted && request == _request) setState(() => _error = e.message);
     }
   }
 
@@ -95,6 +126,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
     String action, {
     bool apply = false,
   }) async {
+    if (_busyOpIds.contains(op.id)) return;
     if (action != 'verify') {
       final confirmed = await showDialog<bool>(
         context: context,
@@ -125,6 +157,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
       );
       if (!mounted || confirmed != true) return;
     }
+    setState(() => _busyOpIds.add(op.id));
     try {
       final result = await widget.api.reconcileCalendarOp(
         op.id,
@@ -153,11 +186,13 @@ class _CalendarScreenState extends State<CalendarScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(e.message)));
+    } finally {
+      if (mounted) setState(() => _busyOpIds.remove(op.id));
     }
   }
 
   Future<void> _deleteEvent(CalendarEvent ev) async {
-    if (ev.id.isEmpty) return;
+    if (ev.id.isEmpty || _busyEventIds.contains(ev.id)) return;
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -176,6 +211,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
       ),
     );
     if (ok != true || !mounted) return;
+    setState(() => _busyEventIds.add(ev.id));
     try {
       await widget.api.deleteCalendarEvent(ev.id);
       if (!mounted) return;
@@ -187,6 +223,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(e.message)));
+    } finally {
+      if (mounted) setState(() => _busyEventIds.remove(ev.id));
     }
   }
 
@@ -247,122 +285,192 @@ class _CalendarScreenState extends State<CalendarScreen> {
               ),
             );
 
-      body = Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-            child: Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _search,
-                    onChanged: (_) => setState(() {}),
-                    decoration: InputDecoration(
-                      hintText: _s.t('Поиск событий', 'Search events'),
-                      prefixIcon: const Icon(Icons.search, size: 20),
-                      isDense: true,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                SegmentedButton<int>(
-                  showSelectedIcon: false,
-                  segments: [
-                    ButtonSegment(value: 7, label: Text(_s.t('7д', '7d'))),
-                    ButtonSegment(value: 14, label: Text(_s.t('14д', '14d'))),
-                    ButtonSegment(value: 30, label: Text(_s.t('30д', '30d'))),
-                  ],
-                  selected: {_rangeDays},
-                  onSelectionChanged: (v) {
-                    setState(() => _rangeDays = v.first);
-                    _load();
+      final todayIso = _isoDate(DateTime.now());
+      final todayCount = events!
+          .where((e) => e.start.length >= 10 && e.start.substring(0, 10) == todayIso)
+          .length;
+
+      final searchField = TextField(
+        controller: _search,
+        onChanged: (_) => setState(() {}),
+        decoration: InputDecoration(
+          hintText: _s.t('Поиск событий', 'Search events'),
+          prefixIcon: const Icon(Icons.search, size: 20),
+          isDense: true,
+          suffixIcon: _search.text.isEmpty
+              ? null
+              : IconButton(
+                  tooltip: _s.t('Очистить', 'Clear'),
+                  icon: const Icon(Icons.close, size: 18),
+                  onPressed: () {
+                    _search.clear();
+                    setState(() {});
                   },
                 ),
-              ],
-            ),
-          ),
-          if (widget.settings != null)
+        ),
+      );
+
+      final rangeSelector = SegmentedButton<int>(
+        showSelectedIcon: false,
+        style: const ButtonStyle(
+          visualDensity: VisualDensity.compact,
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+        segments: [
+          ButtonSegment(value: 1, label: Text(_s.t('Сегодня', 'Today'))),
+          ButtonSegment(value: 7, label: Text(_s.t('7д', '7d'))),
+          ButtonSegment(value: 14, label: Text(_s.t('14д', '14d'))),
+          ButtonSegment(value: 30, label: Text(_s.t('30д', '30d'))),
+        ],
+        selected: {_rangeDays},
+        onSelectionChanged: (v) {
+          setState(() => _rangeDays = v.first);
+          _load();
+        },
+      );
+
+      body = CenteredContent(
+        child: Column(
+          children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.public,
-                    size: 14,
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    '${_s.t("Часовой пояс", "Timezone")}: ${widget.settings!.timezone}',
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  if (constraints.maxWidth < 540) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        searchField,
+                        const SizedBox(height: 8),
+                        rangeSelector,
+                      ],
+                    );
+                  }
+                  return Row(
+                    children: [
+                      Expanded(child: searchField),
+                      const SizedBox(width: 8),
+                      rangeSelector,
+                    ],
+                  );
+                },
+              ),
+            ),
+            if (widget.settings != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.public,
+                      size: 14,
                       color: Theme.of(context).colorScheme.onSurfaceVariant,
                     ),
-                  ),
-                ],
-              ),
-            ),
-          if (_error != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
-              child: InlineAlert(
-                icon: Icons.cloud_off,
-                message: _error!,
-                actionLabel: _s.retry,
-                onAction: _load,
-              ),
-            ),
-          if (_unknownOps.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
-              child: SectionCard(
-                icon: Icons.warning_amber_rounded,
-                title: _s.t(
-                  'Неподтверждённые операции календаря (${_unknownOps.length})',
-                  'Uncertain calendar operations (${_unknownOps.length})',
-                ),
-                child: Column(
-                  children: [
-                    for (final op in _unknownOps)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 6),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '${op.operation}: ${op.title.isEmpty ? op.eventId : op.title}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            Wrap(
-                              children: [
-                                TextButton(
-                                  onPressed: () =>
-                                      _reconcileOp(op, 'verify', apply: true),
-                                  child: Text(_s.t('Проверить', 'Verify')),
-                                ),
-                                TextButton(
-                                  onPressed: () =>
-                                      _reconcileOp(op, 'confirm_not_applied'),
-                                  child: Text(
-                                    _s.t('Не выполнено', 'Not applied'),
-                                  ),
-                                ),
-                                TextButton(
-                                  onPressed: () =>
-                                      _reconcileOp(op, 'confirm_applied'),
-                                  child: Text(_s.t('Выполнено', 'Applied')),
-                                ),
-                              ],
-                            ),
-                          ],
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        '${_s.t("Часовой пояс", "Timezone")}: ${widget.settings!.timezone}',
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
                         ),
                       ),
+                    ),
                   ],
                 ),
               ),
-            ),
-          Expanded(child: list),
-        ],
+            if (_rangeDays == 1 ||
+                widget.onOpenInbox != null ||
+                todayCount > 0)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+                child: TodaySummaryCard(
+                  s: _s,
+                  todayEventsCount: todayCount,
+                  waitingCount: widget.waitingCount,
+                  urgentCount: widget.urgentCount,
+                  draftsCount: widget.draftsCount,
+                  onOpenInbox: widget.onOpenInbox,
+                  onOpenUrgent: widget.onOpenUrgent,
+                  onOpenDrafts: widget.onOpenDrafts,
+                ),
+              ),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
+                child: InlineAlert(
+                  icon: Icons.cloud_off,
+                  message: _error!,
+                  actionLabel: _s.retry,
+                  onAction: _load,
+                ),
+              ),
+            if (_unknownOps.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
+                child: SectionCard(
+                  icon: Icons.warning_amber_rounded,
+                  title: _s.t(
+                    'Неподтверждённые операции календаря (${_unknownOps.length})',
+                    'Uncertain calendar operations (${_unknownOps.length})',
+                  ),
+                  child: Column(
+                    children: [
+                      for (final op in _unknownOps)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '${op.operation}: ${op.title.isEmpty ? op.eventId : op.title}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              Wrap(
+                                children: [
+                                  TextButton(
+                                    onPressed: _busyOpIds.contains(op.id)
+                                        ? null
+                                        : () => _reconcileOp(
+                                            op,
+                                            'verify',
+                                            apply: true,
+                                          ),
+                                    child: Text(_s.t('Проверить', 'Verify')),
+                                  ),
+                                  TextButton(
+                                    onPressed: _busyOpIds.contains(op.id)
+                                        ? null
+                                        : () => _reconcileOp(
+                                            op,
+                                            'confirm_not_applied',
+                                          ),
+                                    child: Text(
+                                      _s.t('Не выполнено', 'Not applied'),
+                                    ),
+                                  ),
+                                  TextButton(
+                                    onPressed: _busyOpIds.contains(op.id)
+                                        ? null
+                                        : () => _reconcileOp(
+                                            op,
+                                            'confirm_applied',
+                                          ),
+                                    child: Text(_s.t('Выполнено', 'Applied')),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            Expanded(child: list),
+          ],
+        ),
       );
     }
 
@@ -400,7 +508,9 @@ class _CalendarScreenState extends State<CalendarScreen> {
           Padding(
             padding: const EdgeInsets.fromLTRB(4, 14, 4, 6),
             child: Text(
-              start != null ? dayTitle(start) : '${e.weekday}, $d',
+              start != null
+                  ? dayTitle(start, isEn: _s.isEn)
+                  : '${e.weekday}, $d',
               style: theme.textTheme.titleSmall?.copyWith(
                 fontWeight: FontWeight.w700,
                 color: theme.colorScheme.primary,
@@ -522,12 +632,16 @@ class _EventCard extends StatelessWidget {
             if (onEdit != null)
               IconButton(
                 tooltip: isEn ? 'Edit' : 'Изменить',
+                constraints: const BoxConstraints(minWidth: 38, minHeight: 38),
+                padding: const EdgeInsets.all(6),
                 icon: const Icon(Icons.edit_outlined, size: 18),
                 onPressed: onEdit,
               ),
             if (onDelete != null)
               IconButton(
                 tooltip: isEn ? 'Delete' : 'Удалить',
+                constraints: const BoxConstraints(minWidth: 38, minHeight: 38),
+                padding: const EdgeInsets.all(6),
                 icon: const Icon(Icons.delete_outline, size: 18),
                 onPressed: onDelete,
               ),
@@ -628,6 +742,7 @@ class _CalendarEventDialogState extends State<_CalendarEventDialog> {
       '${_endDate.text.trim().isEmpty ? _date.text.trim() : _endDate.text.trim()} ${_endTime.text.trim()}';
 
   Future<void> _checkConflictsAndSlots() async {
+    if (_saving) return;
     setState(() {
       _saving = true;
       _error = null;
@@ -659,6 +774,7 @@ class _CalendarEventDialogState extends State<_CalendarEventDialog> {
   }
 
   Future<void> _submit() async {
+    if (_saving) return;
     if (_title.text.trim().isEmpty) {
       setState(
         () => _error = widget.s.t(
@@ -715,146 +831,130 @@ class _CalendarEventDialogState extends State<_CalendarEventDialog> {
             ? s.t('Новое событие', 'New Event')
             : s.t('Изменить событие', 'Edit Event'),
       ),
-      content: SizedBox(
-        width: 420,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              TextField(
-                controller: _title,
+      content: ResponsiveDialogContent(
+        maxWidth: 440,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              controller: _title,
+              decoration: InputDecoration(
+                labelText: s.t('Название', 'Title'),
+              ),
+            ),
+            const SizedBox(height: 10),
+            ResponsiveFieldPair(
+              first: TextField(
+                controller: _date,
                 decoration: InputDecoration(
-                  labelText: s.t('Название', 'Title'),
+                  labelText: s.t('Дата начала', 'Start date'),
                 ),
               ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _date,
-                      decoration: InputDecoration(
-                        labelText: s.t('Дата начала', 'Start date'),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: TextField(
-                      controller: _endDate,
-                      onChanged: (_) => _endDateTouched = true,
-                      decoration: InputDecoration(
-                        labelText: s.t('Дата окончания', 'End date'),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _startTime,
-                      decoration: InputDecoration(
-                        labelText: s.t('Начало (ЧЧ:ММ)', 'Start (HH:MM)'),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: TextField(
-                      controller: _endTime,
-                      decoration: InputDecoration(
-                        labelText: s.t('Конец (ЧЧ:ММ)', 'End (HH:MM)'),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _desc,
-                minLines: 2,
-                maxLines: 4,
+              second: TextField(
+                controller: _endDate,
+                onChanged: (_) => _endDateTouched = true,
                 decoration: InputDecoration(
-                  labelText: s.t('Описание', 'Description'),
+                  labelText: s.t('Дата окончания', 'End date'),
                 ),
               ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  OutlinedButton.icon(
-                    onPressed: _saving ? null : _checkConflictsAndSlots,
-                    icon: const Icon(Icons.event_busy, size: 16),
-                    label: Text(s.t('Проверить конфликты', 'Check conflicts')),
-                  ),
-                ],
-              ),
-              if (_conflicts.isNotEmpty) ...[
-                const SizedBox(height: 10),
-                InlineAlert(
-                  title: s.t('Найдены пересечения', 'Conflicts detected'),
-                  message: _conflicts
-                      .map((c) => '• ${c.title} (${c.start}–${c.end})')
-                      .join('\n'),
+            ),
+            const SizedBox(height: 10),
+            ResponsiveFieldPair(
+              first: TextField(
+                controller: _startTime,
+                decoration: InputDecoration(
+                  labelText: s.t('Начало (ЧЧ:ММ)', 'Start (HH:MM)'),
                 ),
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  value: _allowConflicts,
-                  onChanged: (v) =>
-                      setState(() => _allowConflicts = v ?? false),
-                  title: Text(
-                    s.t(
-                      'Всё равно создать с пересечением',
-                      'Allow overlapping event anyway',
-                    ),
-                    style: const TextStyle(fontSize: 13),
-                  ),
+              ),
+              second: TextField(
+                controller: _endTime,
+                decoration: InputDecoration(
+                  labelText: s.t('Конец (ЧЧ:ММ)', 'End (HH:MM)'),
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _desc,
+              minLines: 2,
+              maxLines: 4,
+              decoration: InputDecoration(
+                labelText: s.t('Описание', 'Description'),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              children: [
+                OutlinedButton.icon(
+                  onPressed: _saving ? null : _checkConflictsAndSlots,
+                  icon: const Icon(Icons.event_busy, size: 16),
+                  label: Text(s.t('Проверить конфликты', 'Check conflicts')),
                 ),
               ],
-              if (_freeSlots.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Text(
+            ),
+            if (_conflicts.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              InlineAlert(
+                title: s.t('Найдены пересечения', 'Conflicts detected'),
+                message: _conflicts
+                    .map((c) => '• ${c.title} (${c.start}–${c.end})')
+                    .join('\n'),
+              ),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                value: _allowConflicts,
+                onChanged: (v) =>
+                    setState(() => _allowConflicts = v ?? false),
+                title: Text(
                   s.t(
-                    'Свободные слоты на этот день:',
-                    'Free slots on this day:',
+                    'Всё равно создать с пересечением',
+                    'Allow overlapping event anyway',
                   ),
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
+                  style: const TextStyle(fontSize: 13),
                 ),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: [
-                    for (final slot in _freeSlots)
-                      ActionChip(
-                        label: Text(
-                          '${slot.start.length >= 16 ? slot.start.substring(11, 16) : slot.start}'
-                          '–${slot.end.length >= 16 ? slot.end.substring(11, 16) : slot.end}',
-                        ),
-                        onPressed: () => setState(() {
-                          if (slot.start.length >= 16) {
-                            _startTime.text = slot.start.substring(11, 16);
-                          }
-                          if (slot.end.length >= 16) {
-                            _endTime.text = slot.end.substring(11, 16);
-                          }
-                        }),
-                      ),
-                  ],
-                ),
-              ],
-              if (_error != null) ...[
-                const SizedBox(height: 10),
-                InlineAlert(message: _error!),
-              ],
+              ),
             ],
-          ),
+            if (_freeSlots.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                s.t(
+                  'Свободные слоты на этот день:',
+                  'Free slots on this day:',
+                ),
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final slot in _freeSlots)
+                    ActionChip(
+                      label: Text(
+                        '${slot.start.length >= 16 ? slot.start.substring(11, 16) : slot.start}'
+                        '–${slot.end.length >= 16 ? slot.end.substring(11, 16) : slot.end}',
+                      ),
+                      onPressed: () => setState(() {
+                        if (slot.start.length >= 16) {
+                          _startTime.text = slot.start.substring(11, 16);
+                        }
+                        if (slot.end.length >= 16) {
+                          _endTime.text = slot.end.substring(11, 16);
+                        }
+                      }),
+                    ),
+                ],
+              ),
+            ],
+            if (_error != null) ...[
+              const SizedBox(height: 10),
+              InlineAlert(message: _error!),
+            ],
+          ],
         ),
       ),
       actions: [

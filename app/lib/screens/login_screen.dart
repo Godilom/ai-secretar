@@ -29,6 +29,7 @@ class _LoginScreenState extends State<LoginScreen> {
   String? _error;
 
   Future<void> _toggleRegisterMode() async {
+    if (_loading) return;
     if (_registerMode) {
       setState(() {
         _registerMode = false;
@@ -141,17 +142,18 @@ class _LoginScreenState extends State<LoginScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final compact = MediaQuery.sizeOf(context).width < 380;
 
     return Scaffold(
       body: SafeArea(
         child: Center(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(24),
+            padding: EdgeInsets.all(compact ? 14 : 24),
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 400),
               child: Card(
                 child: Padding(
-                  padding: const EdgeInsets.all(28),
+                  padding: EdgeInsets.all(compact ? 18 : 28),
                   child: AutofillGroup(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -259,12 +261,20 @@ class _LoginScreenState extends State<LoginScreen> {
                           onSubmitted: _registerMode ? null : (_) => _submit(),
                         ),
                         if (_registerMode) ...[
+                          const SizedBox(height: 12),
                           TextField(
                             controller: _setupCode,
                             obscureText: true,
                             decoration: InputDecoration(
-                              labelText: "Код настройки / Setup code",
-                              helperText: "setup.code (15 min)",
+                              labelText: tr('Код настройки', 'Setup code'),
+                              helperText: tr(
+                                'Из файла setup.code (действует 15 мин)',
+                                'From setup.code (valid 15 min)',
+                              ),
+                              prefixIcon: const Icon(
+                                Icons.vpn_key_outlined,
+                                size: 20,
+                              ),
                             ),
                           ),
                           const SizedBox(height: 12),
@@ -290,8 +300,14 @@ class _LoginScreenState extends State<LoginScreen> {
                             controller: _server,
                             decoration: InputDecoration(
                               labelText: tr('Адрес сервера', 'Server address'),
-                              helperText: 'Например, http://127.0.0.1:8080',
-                              prefixIcon: Icon(Icons.dns_outlined, size: 20),
+                              helperText: tr(
+                                'Например, http://127.0.0.1:8080',
+                                'e.g. http://127.0.0.1:8080',
+                              ),
+                              prefixIcon: const Icon(
+                                Icons.dns_outlined,
+                                size: 20,
+                              ),
                             ),
                             keyboardType: TextInputType.url,
                             onSubmitted: (_) => _submit(),
@@ -326,7 +342,10 @@ class _LoginScreenState extends State<LoginScreen> {
                           onPressed: _loading ? null : _toggleRegisterMode,
                           child: Text(
                             _registerMode
-                                ? 'У меня уже есть аккаунт'
+                                ? tr(
+                                    'У меня уже есть аккаунт',
+                                    'I already have an account',
+                                  )
                                 : (_canRegisterOwner
                                       ? tr(
                                           'Создать первого владельца',
@@ -336,24 +355,34 @@ class _LoginScreenState extends State<LoginScreen> {
                                           'Первый запуск? Создать владельца',
                                           'First run? Create owner',
                                         )),
+                            textAlign: TextAlign.center,
                           ),
                         ),
                         const SizedBox(height: 6),
-                        TextButton.icon(
+                        TextButton(
                           onPressed: () =>
                               setState(() => _showServer = !_showServer),
-                          icon: const Icon(Icons.dns_outlined, size: 16),
-                          label: Text(
-                            _showServer
-                                ? tr(
-                                    'Скрыть адрес сервера',
-                                    'Hide server address',
-                                  )
-                                : '${tr('Сервер', 'Server')}: ${widget.api.baseUrl}',
-                            overflow: TextOverflow.ellipsis,
-                          ),
                           style: TextButton.styleFrom(
                             foregroundColor: scheme.onSurfaceVariant,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(Icons.dns_outlined, size: 16),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  _showServer
+                                      ? tr(
+                                          'Скрыть адрес сервера',
+                                          'Hide server address',
+                                        )
+                                      : '${tr('Сервер', 'Server')}: ${widget.api.baseUrl}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ],

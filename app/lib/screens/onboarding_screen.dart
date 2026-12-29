@@ -1,84 +1,12 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../api.dart';
+import '../entities/mail/mail_presets.dart';
 import '../l10n.dart';
 import '../models.dart';
 import '../ui.dart';
 
-const commonTimezones = [
-  'Europe/Moscow',
-  'Asia/Almaty',
-  'Asia/Yekaterinburg',
-  'Asia/Novosibirsk',
-  'Europe/Kaliningrad',
-  'Europe/Minsk',
-  'Europe/London',
-  'Europe/Berlin',
-  'America/New_York',
-  'America/Los_Angeles',
-  'Asia/Dubai',
-  'Asia/Tokyo',
-  'UTC',
-];
-
-class MailProviderPreset {
-  const MailProviderPreset({
-    required this.name,
-    required this.imapHost,
-    required this.imapPort,
-    required this.smtpHost,
-    required this.smtpPort,
-    required this.hintRu,
-    required this.hintEn,
-  });
-
-  final String name;
-  final String imapHost;
-  final int imapPort;
-  final String smtpHost;
-  final int smtpPort;
-  final String hintRu;
-  final String hintEn;
-}
-
-const mailPresets = [
-  MailProviderPreset(
-    name: 'Яндекс',
-    imapHost: 'imap.yandex.ru',
-    imapPort: 993,
-    smtpHost: 'smtp.yandex.ru',
-    smtpPort: 465,
-    hintRu: 'Создайте пароль приложения в Яндекс ID → Безопасность → Пароли приложений.',
-    hintEn: 'Create an app password in Yandex ID → Security → App passwords.',
-  ),
-  MailProviderPreset(
-    name: 'Mail.ru',
-    imapHost: 'imap.mail.ru',
-    imapPort: 993,
-    smtpHost: 'smtp.mail.ru',
-    smtpPort: 465,
-    hintRu: 'Используйте пароль для внешнего приложения из настроек безопасности Mail.ru.',
-    hintEn: 'Use an external app password from Mail.ru security settings.',
-  ),
-  MailProviderPreset(
-    name: 'Gmail (IMAP)',
-    imapHost: 'imap.gmail.com',
-    imapPort: 993,
-    smtpHost: 'smtp.gmail.com',
-    smtpPort: 465,
-    hintRu: 'Включите 2FA в Google Account и создайте 16-значный пароль приложения.',
-    hintEn: 'Enable 2FA in Google Account and generate a 16-char app password.',
-  ),
-  MailProviderPreset(
-    name: 'Custom IMAP/SMTP',
-    imapHost: '',
-    imapPort: 993,
-    smtpHost: '',
-    smtpPort: 465,
-    hintRu: 'Укажите публичный хост почтового сервера (локальные адреса заблокированы SSRF-защитой).',
-    hintEn: 'Enter a public mail host (loopback/private hosts are blocked by SSRF guard).',
-  ),
-];
+export '../entities/mail/mail_presets.dart';
 
 /// Guided 5-step onboarding wizard:
 /// 1. Profile -> 2. Language/Theme/Timezone -> 3. First Mail Account + Connection Test
@@ -91,6 +19,7 @@ class OnboardingScreen extends StatefulWidget {
     required this.initialSettings,
     required this.onSettingsUpdated,
     required this.onCompleted,
+    this.onClose,
   });
 
   final ApiClient api;
@@ -98,6 +27,7 @@ class OnboardingScreen extends StatefulWidget {
   final UserSettings initialSettings;
   final void Function(UserSettings settings) onSettingsUpdated;
   final VoidCallback onCompleted;
+  final VoidCallback? onClose;
 
   @override
   State<OnboardingScreen> createState() => _OnboardingScreenState();
@@ -122,7 +52,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
 
   // Step 3: first account
   int _presetIndex = 0;
-  final _accName = TextEditingController(text: 'Основная почта');
+  late final _accName = TextEditingController(
+    text: _s.t('Основная почта', 'Primary mail'),
+  );
   final _accSender = TextEditingController();
   final _accImapHost = TextEditingController(text: mailPresets[0].imapHost);
   final _accImapPort = TextEditingController(
@@ -212,6 +144,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   }
 
   Future<void> _saveAndTestAccount() async {
+    if (_busy) return;
     final sender = _accSender.text.trim();
     if (sender.isEmpty || !sender.contains('@')) {
       setState(
@@ -316,6 +249,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   }
 
   Future<void> _nextStep() async {
+    if (_busy) return;
     if (_step == 0) {
       final ok = await _savePatch({
         'profile': {'display_name': _displayName.text.trim()},
@@ -369,19 +303,30 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(_s.t('Настройка AI Secretary', 'AI Secretary Setup')),
+        leading: widget.onClose != null
+            ? IconButton(
+                tooltip: _s.close,
+                icon: const Icon(Icons.arrow_back),
+                onPressed: _busy ? null : widget.onClose,
+              )
+            : null,
+        title: Text(
+          _s.t('Настройка AI Secretary', 'AI Secretary Setup'),
+          overflow: TextOverflow.ellipsis,
+        ),
         actions: [
-          TextButton(
-            onPressed: _busy
-                ? null
-                : () async {
-                    await _savePatch({'onboarding_completed': true});
-                    if (mounted && _settings.onboardingCompleted) {
-                      widget.onCompleted();
-                    }
-                  },
-            child: Text(_s.skip),
-          ),
+          if (widget.onClose == null)
+            TextButton(
+              onPressed: _busy
+                  ? null
+                  : () async {
+                      await _savePatch({'onboarding_completed': true});
+                      if (mounted && _settings.onboardingCompleted) {
+                        widget.onCompleted();
+                      }
+                    },
+              child: Text(_s.skip),
+            ),
           const SizedBox(width: 8),
         ],
       ),
@@ -489,13 +434,23 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           ),
         ),
         const SizedBox(height: 8),
-        SegmentedButton<String>(
-          segments: const [
-            ButtonSegment(value: 'ru', label: Text('Русский')),
-            ButtonSegment(value: 'en', label: Text('English')),
-          ],
-          selected: {_language},
-          onSelectionChanged: (v) => setState(() => _language = v.first),
+        SizedBox(
+          width: double.infinity,
+          child: SegmentedButton<String>(
+            showSelectedIcon: false,
+            segments: const [
+              ButtonSegment(
+                value: 'ru',
+                label: Text('Русский', maxLines: 1, overflow: TextOverflow.ellipsis),
+              ),
+              ButtonSegment(
+                value: 'en',
+                label: Text('English', maxLines: 1, overflow: TextOverflow.ellipsis),
+              ),
+            ],
+            selected: {_language},
+            onSelectionChanged: (v) => setState(() => _language = v.first),
+          ),
         ),
         const SizedBox(height: 18),
         Text(
@@ -505,20 +460,39 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           ),
         ),
         const SizedBox(height: 8),
-        SegmentedButton<String>(
-          segments: [
-            ButtonSegment(
-              value: 'system',
-              label: Text(_s.t('Системная', 'System')),
-            ),
-            ButtonSegment(
-              value: 'light',
-              label: Text(_s.t('Светлая', 'Light')),
-            ),
-            ButtonSegment(value: 'dark', label: Text(_s.t('Тёмная', 'Dark'))),
-          ],
-          selected: {_themeMode},
-          onSelectionChanged: (v) => setState(() => _themeMode = v.first),
+        SizedBox(
+          width: double.infinity,
+          child: SegmentedButton<String>(
+            showSelectedIcon: false,
+            segments: [
+              ButtonSegment(
+                value: 'system',
+                label: Text(
+                  _s.t('Системная', 'System'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              ButtonSegment(
+                value: 'light',
+                label: Text(
+                  _s.t('Светлая', 'Light'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              ButtonSegment(
+                value: 'dark',
+                label: Text(
+                  _s.t('Тёмная', 'Dark'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+            selected: {_themeMode},
+            onSelectionChanged: (v) => setState(() => _themeMode = v.first),
+          ),
         ),
         const SizedBox(height: 18),
         Text(
@@ -606,44 +580,32 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           keyboardType: TextInputType.emailAddress,
         ),
         const SizedBox(height: 10),
-        Row(
-          children: [
-            Expanded(
-              flex: 3,
-              child: TextField(
-                controller: _accImapHost,
-                decoration: const InputDecoration(labelText: 'IMAP host'),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: TextField(
-                controller: _accImapPort,
-                decoration: const InputDecoration(labelText: 'Port'),
-                keyboardType: TextInputType.number,
-              ),
-            ),
-          ],
+        ResponsiveFieldPair(
+          firstFlex: 3,
+          secondFlex: 1,
+          first: TextField(
+            controller: _accImapHost,
+            decoration: const InputDecoration(labelText: 'IMAP host'),
+          ),
+          second: TextField(
+            controller: _accImapPort,
+            decoration: const InputDecoration(labelText: 'Port'),
+            keyboardType: TextInputType.number,
+          ),
         ),
         const SizedBox(height: 10),
-        Row(
-          children: [
-            Expanded(
-              flex: 3,
-              child: TextField(
-                controller: _accSmtpHost,
-                decoration: const InputDecoration(labelText: 'SMTP host'),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: TextField(
-                controller: _accSmtpPort,
-                decoration: const InputDecoration(labelText: 'Port'),
-                keyboardType: TextInputType.number,
-              ),
-            ),
-          ],
+        ResponsiveFieldPair(
+          firstFlex: 3,
+          secondFlex: 1,
+          first: TextField(
+            controller: _accSmtpHost,
+            decoration: const InputDecoration(labelText: 'SMTP host'),
+          ),
+          second: TextField(
+            controller: _accSmtpPort,
+            decoration: const InputDecoration(labelText: 'Port'),
+            keyboardType: TextInputType.number,
+          ),
         ),
         const SizedBox(height: 10),
         TextField(
@@ -669,6 +631,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 : null,
           ),
         ),
+        const SizedBox(height: 10),
         TextField(
           controller: _accSmtpPass,
           obscureText: true,
