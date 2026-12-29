@@ -154,7 +154,17 @@ Pop-Location
 ## 6. Результат GitHub Actions
 
 - **Ветка:** `feature/v0.6.1-package-4`
-- **Статус CI:** *(обновляется после публикации ветки и завершения workflow `Local stack checks`)*
+- **Проверенный SHA:** `0c7549477babd33615ea068e6cc2fff9af242784`
+- **Запуск:** [Local stack checks · #52609164305](https://github.com/daniyalvaleev-png/ai-secretary/actions/runs/52609164305) — **SUCCESS (6/6 джобов)**
+
+| Задание CI | Статус | Ссылка |
+|---|---|---|
+| `client-and-compose` (Flutter analyze, 46/46 tests, Web build, Compose smoke) | **SUCCESS** | [job 162794620918](https://github.com/daniyalvaleev-png/ai-secretary/actions/runs/52609164305/job/162794620918) |
+| `windows-dpapi` (Windows Server 2022 DPAPI 1/1) | **SUCCESS** | [job 162794620906](https://github.com/daniyalvaleev-png/ai-secretary/actions/runs/52609164305/job/162794620906) |
+| `go (go-gateway)` (tests, Linux `-race`, vet, build, govulncheck) | **SUCCESS** | [job 162794620846](https://github.com/daniyalvaleev-png/ai-secretary/actions/runs/52609164305/job/162794620846) |
+| `go (calendar-mcp)` (tests, Linux `-race`, vet, build, govulncheck) | **SUCCESS** | [job 162794620886](https://github.com/daniyalvaleev-png/ai-secretary/actions/runs/52609164305/job/162794620886) |
+| `go (telegram-adapter)` (tests, Linux `-race`, vet, build, govulncheck) | **SUCCESS** | [job 162794620973](https://github.com/daniyalvaleev-png/ai-secretary/actions/runs/52609164305/job/162794620973) |
+| `python` (locked deps, Ops + protected recovery, Agent, pip-audit) | **SUCCESS** | [job 162794620524](https://github.com/daniyalvaleev-png/ai-secretary/actions/runs/52609164305/job/162794620524) |
 
 ---
 
