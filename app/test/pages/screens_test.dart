@@ -71,7 +71,6 @@ void main() {
       notifier = FakeNotifier();
       opened = [];
       pressed = [];
-      live.start();
     });
 
     Widget page({
@@ -131,6 +130,7 @@ void main() {
       tester,
     ) async {
       await show(tester, page());
+      live.start();
       receive();
       await tester.pump();
       await tester.pump(const Duration(seconds: 1));
@@ -146,6 +146,7 @@ void main() {
       tester,
     ) async {
       await show(tester, page());
+      live.start();
       for (final state in [
         AppLifecycleState.inactive,
         AppLifecycleState.hidden,
@@ -260,27 +261,29 @@ void main() {
       drafts = FakeDrafts();
     });
 
+    Widget page() => EmailPage(
+      uid: 7,
+      emails: emails,
+      drafts: drafts,
+      live: live,
+      s: _s,
+      accountLabel: (_) => 'Работа',
+    );
+
     Future<void> open(WidgetTester tester, Email email) {
       emails.current = email;
-      return show(
-        tester,
-        EmailPage(
-          uid: 7,
-          emails: emails,
-          drafts: drafts,
-          live: live,
-          s: _s,
-          accountLabel: (_) => 'Работа',
-        ),
-      );
+      return show(tester, page());
     }
 
     testWidgets('старый черновик, замена и переписывание — с вопросом', (
       tester,
     ) async {
       drafts.legacy = 'из прошлой версии';
-      final opening = open(tester, anEmail(status: 'draft_ready', draft: 'ИИ'));
-      await opening;
+      emails.current = anEmail(status: 'draft_ready', draft: 'ИИ');
+      await tester.pumpWidget(MaterialApp(home: page()));
+      // Под вопросом крутится индикатор загрузки, поэтому ждём по времени.
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
       expect(find.text('Восстановить старый черновик?'), findsOneWidget);
       await tapText(tester, 'Восстановить');
       expect(find.text('из прошлой версии'), findsOneWidget);
@@ -522,8 +525,8 @@ void main() {
     expect(find.text('Попыток ещё не было'), findsOneWidget);
     await tapText(tester, 'Отменить задачу');
     expect(jobs.calls, contains('cancel 1'));
-    await tapText(tester, 'Завершены');
-    expect(jobs.calls.last, 'snapshot completed');
+    await tapText(tester, 'Активные');
+    expect(jobs.calls.last, 'snapshot running');
     await close(tester);
   });
 
