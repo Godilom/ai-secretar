@@ -34,10 +34,6 @@ jobs:
         run: |
           flutter test --no-pub --coverage --reporter=expanded
           dart run tool/coverage.dart
-      # временно: снимки экранов в журнал
-      - run: |
-          flutter test --no-pub --update-goldens test/screenshots.dart
-          for f in ../docs/screenshots/app-*.png; do echo "SHOT $(basename $f)"; base64 -w 4000 $f; echo "ENDSHOT"; done
 
   # APK для своего телефона: Actions → запуск → Artifacts. Подпись отладочная,
   # для магазина нужен свой ключ.
@@ -57,7 +53,7 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get --enforce-lockfile
-      - run: sdkmanager 'platforms;android-37'
+      - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37"'
       - run: flutter build apk --release --no-pub --target-platform android-arm,android-arm64
       - uses: actions/upload-artifact@v4
         with:
