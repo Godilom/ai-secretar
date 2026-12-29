@@ -1,0 +1,39 @@
+name: mobile-apk
+
+# Собирает APK для установки на телефон. Запуск вручную: Actions → mobile-apk → Run workflow
+on:
+  workflow_dispatch:
+  push:
+    branches: [mobile-apk]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: npm ci
+      - run: npx expo prebuild --platform android --no-install
+      # Подпись тестовая (debug): для установки на свой телефон хватает, для магазина нужен свой ключ
+      - run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a
+        working-directory: mobile/android
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-secretary-apk
+          path: mobile/android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
