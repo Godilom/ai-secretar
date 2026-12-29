@@ -1,0 +1,29 @@
+name: flutter-audit
+
+# Замер покрытия приложения тестами, код не меняет
+on:
+  push:
+    branches: [flutter-audit]
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter analyze --no-pub
+      - run: flutter test --no-pub --coverage || echo "::warning::есть упавшие тесты"
+      - name: Покрытие по файлам
+        run: |
+          awk -F: '/^SF:/{f=$2} /^LF:/{l=$2} /^LH:/{h=$2; L+=l; H+=h; printf "COV %5.1f%% %5d/%-5d %s\n", (l?100*h/l:0), h, l, f} END{printf "COV-TOTAL %.1f%% %d/%d\n", 100*H/L, H, L}' coverage/lcov.info | sort -k2n
