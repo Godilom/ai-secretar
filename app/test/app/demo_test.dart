@@ -80,7 +80,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Отправлено'), findsWidgets);
 
-    await tester.pageBack();
+    await tester.tap(find.byType(BackButton));
     await tester.pumpAndSettle();
     await leaveDemo(tester);
     expect(find.text(_banner), findsNothing);
@@ -108,7 +108,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text(content), findsWidgets, reason: tab);
     }
-    await tester.tap(find.byIcon(Icons.inbox).last, warnIfMissed: false);
+    await tester.tap(find.text('Почта').last);
     await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 30));
