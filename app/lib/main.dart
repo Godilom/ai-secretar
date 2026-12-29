@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api.dart';
+import 'app/offline_session_screen.dart';
 import 'client_storage.dart';
 import 'models.dart';
 import 'screens/login_screen.dart';
@@ -178,14 +179,16 @@ class _SecretaryAppState extends State<SecretaryApp> {
   @override
   Widget build(BuildContext context) {
     final loginAtBuild = _login;
+    final isEn = _settings.language.toLowerCase().startsWith('en');
     final Widget home;
     if (_restoring) {
       home = const Scaffold(body: Center(child: CircularProgressIndicator()));
     } else if (_connectionError != null) {
-      home = _OfflineSessionScreen(
+      home = OfflineSessionScreen(
         message: _connectionError!,
         onRetry: _restoreSession,
         onSignOutLocally: _forceLocalSignOut,
+        isEn: isEn,
       );
     } else if (_login == null) {
       home = LoginScreen(api: widget.api, onLoggedIn: _onLoggedIn);
@@ -208,8 +211,6 @@ class _SecretaryAppState extends State<SecretaryApp> {
       );
     }
 
-    final isEn = _settings.language.toLowerCase().startsWith('en');
-
     return MaterialApp(
       title: isEn ? 'AI Secretary' : 'ИИ-секретарь',
       navigatorKey: _navigator,
@@ -220,62 +221,7 @@ class _SecretaryAppState extends State<SecretaryApp> {
       locale: Locale(isEn ? 'en' : 'ru'),
       supportedLocales: const [Locale('ru'), Locale('en')],
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
-      builder: (context, child) => ColoredBox(
-        color: Theme.of(context).scaffoldBackgroundColor,
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 1280),
-            child: child,
-          ),
-        ),
-      ),
       home: home,
-    );
-  }
-}
-
-class _OfflineSessionScreen extends StatelessWidget {
-  const _OfflineSessionScreen({
-    required this.message,
-    required this.onRetry,
-    required this.onSignOutLocally,
-  });
-
-  final String message;
-  final VoidCallback onRetry;
-  final VoidCallback onSignOutLocally;
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      body: Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 420),
-            child: EmptyState(
-              icon: Icons.cloud_off,
-              title: 'Сервер временно недоступен',
-              subtitle:
-                  '$message\n\nЛокальная сессия сохранена. Повторите подключение, когда Core снова станет доступен.',
-              action: Column(
-                children: [
-                  FilledButton.icon(
-                    onPressed: onRetry,
-                    icon: const Icon(Icons.refresh),
-                    label: const Text('Повторить подключение'),
-                  ),
-                  const SizedBox(height: 8),
-                  TextButton(
-                    onPressed: onSignOutLocally,
-                    child: const Text('Сменить сервер / Войти заново'),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
     );
   }
 }
