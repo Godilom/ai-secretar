@@ -1,17 +1,26 @@
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:secretary_app/api.dart';
-import 'package:secretary_app/main.dart';
-import 'package:secretary_app/live.dart';
-import 'package:secretary_app/ui.dart';
+import 'package:secretary_app/app/app.dart';
+import 'package:secretary_app/entities/app_event/api/http_event_feed.dart';
+import 'package:secretary_app/entities/app_event/api/prefs_event_cursor_store.dart';
+import 'package:secretary_app/entities/app_event/app_event.dart';
+import 'package:secretary_app/entities/email/email.dart';
+import 'package:secretary_app/entities/session/api/http_auth_repository.dart';
+import 'package:secretary_app/shared/api/api_client.dart';
+import 'package:secretary_app/shared/api/api_exception.dart';
+import 'package:secretary_app/shared/i18n/dates.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+LiveUpdates liveFor(ApiClient api) => LiveUpdates(
+  HttpEventFeed(api),
+  cursors: PrefsEventCursorStore(scope: api.storageScope, login: 'alice'),
+);
 
 /// Поддельный шлюз: хранит письма в памяти и отвечает так же, как настоящий
 class FakeGateway {
@@ -638,7 +647,7 @@ void main() {
       )..token = 'tok';
 
       await expectLater(
-        api.me(),
+        HttpAuthRepository(api).identify(),
         throwsA(
           isA<ApiException>()
               .having((e) => e.kind, 'kind', ApiErrorKind.timeout)
@@ -911,7 +920,7 @@ void main() {
       );
     });
     final api = ApiClient(httpClient: mock, baseUrl: 'https://gw');
-    final live = LiveUpdates(api, login: 'alice');
+    final live = liveFor(api);
     final seen = <int>[];
     final sub = live.stream.listen((e) => seen.add(e.id));
     live.start();
@@ -970,7 +979,7 @@ void main() {
 
       // Session 1: receives event 2, ACK fails with 503, then client stops (simulated reload/restart).
       final api1 = ApiClient(httpClient: mock, baseUrl: 'https://gw');
-      final live1 = LiveUpdates(api1, login: 'alice');
+      final live1 = liveFor(api1);
       final seen1 = <int>[];
       final sub1 = live1.stream.listen((e) => seen1.add(e.id));
       live1.start();
@@ -990,7 +999,7 @@ void main() {
       // Session 2: Core recovers, new LiveUpdates instance flushes persisted ACK without duplicating event 2.
       failAck = false;
       final api2 = ApiClient(httpClient: mock, baseUrl: 'https://gw');
-      final live2 = LiveUpdates(api2, login: 'alice');
+      final live2 = liveFor(api2);
       final seen2 = <int>[];
       final sub2 = live2.stream.listen((e) => seen2.add(e.id));
       live2.start();

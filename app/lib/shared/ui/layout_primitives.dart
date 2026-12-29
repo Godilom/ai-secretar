@@ -55,10 +55,7 @@ class SectionCard extends StatelessWidget {
                     children: [
                       headerTitle,
                       const SizedBox(height: AppSpacing.sm),
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        child: trailing!,
-                      ),
+                      Align(alignment: Alignment.centerLeft, child: trailing!),
                     ],
                   );
                 }
@@ -67,10 +64,7 @@ class SectionCard extends StatelessWidget {
                   children: [
                     Expanded(child: headerTitle),
                     const SizedBox(width: AppSpacing.sm),
-                    Flexible(
-                      flex: 0,
-                      child: trailing!,
-                    ),
+                    Flexible(flex: 0, child: trailing!),
                   ],
                 );
               },
@@ -171,10 +165,7 @@ class InlineAlert extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               Expanded(child: textCol),
-              if (actionBtn != null) ...[
-                const SizedBox(width: 6),
-                actionBtn,
-              ],
+              if (actionBtn != null) ...[const SizedBox(width: 6), actionBtn],
             ],
           );
         },

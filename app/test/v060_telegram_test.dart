@@ -5,9 +5,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:secretary_app/api.dart';
-import 'package:secretary_app/client_storage.dart';
-import 'package:secretary_app/main.dart';
+import 'package:secretary_app/app/app.dart';
+import 'package:secretary_app/shared/api/api_client.dart';
+import 'package:secretary_app/shared/storage/client_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _V060TelegramGateway {
@@ -125,66 +125,73 @@ void main() {
     await ClientStorage.writeSession('tok-v060', server: 'https://gw');
   });
 
-  testWidgets('Telegram settings: generate one-time link, show linked state, and unlink', (
-    tester,
-  ) async {
-    final gw = _V060TelegramGateway(tgConfigured: true);
-    await tester.pumpWidget(
-      SecretaryApp(api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw')),
-    );
-    await tester.pumpAndSettle();
+  testWidgets(
+    'Telegram settings: generate one-time link, show linked state, and unlink',
+    (tester) async {
+      final gw = _V060TelegramGateway(tgConfigured: true);
+      await tester.pumpWidget(
+        SecretaryApp(
+          api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
+        ),
+      );
+      await tester.pumpAndSettle();
 
-    // Open Settings tab.
-    await tester.tap(find.byIcon(Icons.settings_outlined).first);
-    await tester.pumpAndSettle();
+      // Open Settings tab.
+      await tester.tap(find.byIcon(Icons.settings_outlined).first);
+      await tester.pumpAndSettle();
 
-    final list = find
-        .descendant(
-          of: find.byType(ListView),
-          matching: find.byType(Scrollable),
-        )
-        .first;
-    await tester.scrollUntilVisible(
-      find.text('Подключить Telegram'),
-      300,
-      scrollable: list,
-    );
-    await tester.pumpAndSettle();
+      final list = find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.text('Подключить Telegram'),
+        300,
+        scrollable: list,
+      );
+      await tester.pumpAndSettle();
 
-    expect(find.textContaining('@ai_secretary_demo_bot'), findsOneWidget);
-    expect(find.text('Подключить Telegram'), findsOneWidget);
+      expect(find.textContaining('@ai_secretary_demo_bot'), findsOneWidget);
+      expect(find.text('Подключить Telegram'), findsOneWidget);
 
-    // Tap Connect -> generates one-time deep link and displays it.
-    await tester.tap(find.text('Подключить Telegram'));
-    await tester.pumpAndSettle();
-    expect(gw.linkCalls, 1);
-    expect(
-      find.textContaining('https://t.me/ai_secretary_demo_bot?start=ONE_TIME_CODE_XYZ_123456'),
-      findsOneWidget,
-    );
+      // Tap Connect -> generates one-time deep link and displays it.
+      await tester.tap(find.text('Подключить Telegram'));
+      await tester.pumpAndSettle();
+      expect(gw.linkCalls, 1);
+      expect(
+        find.textContaining(
+          'https://t.me/ai_secretary_demo_bot?start=ONE_TIME_CODE_XYZ_123456',
+        ),
+        findsOneWidget,
+      );
 
-    // Simulate user completing /start in Telegram, then refresh status.
-    gw.tgLinked = true;
-    await tester.tap(find.text('Обновить статус'));
-    await tester.pumpAndSettle();
-    expect(find.text('Подключён'), findsOneWidget);
-    expect(find.text('Отключить'), findsOneWidget);
+      // Simulate user completing /start in Telegram, then refresh status.
+      gw.tgLinked = true;
+      await tester.tap(find.text('Обновить статус'));
+      await tester.pumpAndSettle();
+      expect(find.text('Подключён'), findsOneWidget);
+      expect(find.text('Отключить'), findsOneWidget);
 
-    // Unlink with confirmation dialog.
-    await tester.tap(find.text('Отключить'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Отключить').last);
-    await tester.pumpAndSettle();
-    expect(gw.unlinkCalls, 1);
-    expect(find.text('Не подключён'), findsOneWidget);
-  });
+      // Unlink with confirmation dialog.
+      await tester.tap(find.text('Отключить'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Отключить').last);
+      await tester.pumpAndSettle();
+      expect(gw.unlinkCalls, 1);
+      expect(find.text('Не подключён'), findsOneWidget);
+    },
+  );
 
   testWidgets('Flutter works cleanly when Telegram microservice is disabled', (
     tester,
   ) async {
     final gw = _V060TelegramGateway(tgConfigured: false);
     await tester.pumpWidget(
-      SecretaryApp(api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw')),
+      SecretaryApp(
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
+      ),
     );
     await tester.pumpAndSettle();
 

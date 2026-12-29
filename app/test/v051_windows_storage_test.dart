@@ -1,12 +1,11 @@
-import 'package:flutter/foundation.dart';
-
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage_windows/flutter_secure_storage_windows.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
-import 'package:secretary_app/client_storage.dart';
+import 'package:secretary_app/shared/storage/client_storage.dart';
 
 class _TemporaryPathProvider extends PathProviderPlatform {
   _TemporaryPathProvider(this.path);

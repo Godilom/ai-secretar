@@ -6,11 +6,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:secretary_app/api.dart';
-import 'package:secretary_app/app/offline_session_screen.dart';
-import 'package:secretary_app/client_storage.dart';
-import 'package:secretary_app/main.dart';
-import 'package:secretary_app/ui.dart';
+import 'package:secretary_app/app/app.dart';
+import 'package:secretary_app/entities/job/job.dart';
+import 'package:secretary_app/entities/mail_account/mail_account.dart';
+import 'package:secretary_app/pages/offline_session/offline_session.dart';
+import 'package:secretary_app/shared/api/api_client.dart';
+import 'package:secretary_app/shared/i18n/dates.dart';
+import 'package:secretary_app/shared/storage/client_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _Package4Gateway {
@@ -625,10 +627,7 @@ void main() {
       // Tap "Активные" (running, delayed) then quickly switch to "DLQ" (dead, fast)
       await tester.tap(find.widgetWithText(ChoiceChip, 'Активные'));
       await tester.pump();
-      await tester.drag(
-        find.byType(ListView).at(1),
-        const Offset(-300, 0),
-      );
+      await tester.drag(find.byType(ListView).at(1), const Offset(-300, 0));
       await tester.pump();
       await tester.tap(find.widgetWithText(ChoiceChip, 'DLQ'));
       await tester.pumpAndSettle();
@@ -736,7 +735,7 @@ void main() {
     },
   );
 
-  testWidgets('error recovery on JobsScreen and bilingual OfflineSessionScreen', (
+  testWidgets('error recovery on JobsScreen and bilingual OfflineSessionPage', (
     tester,
   ) async {
     final gw = _Package4Gateway()..failJobs = true;
@@ -757,10 +756,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('#51'), findsOneWidget);
 
-    // OfflineSessionScreen renders clean English when isEn == true
+    // OfflineSessionPage renders clean English when isEn == true
     await tester.pumpWidget(
       MaterialApp(
-        home: OfflineSessionScreen(
+        home: OfflineSessionPage(
           message: 'Connection refused',
           onRetry: () {},
           onSignOutLocally: () {},

@@ -1,0 +1,31 @@
+name: Мобильное приложение
+on:
+  push:
+    paths: ['app/**', '.github/workflows/flutter-app.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    working-directory: app
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - name: Форматирование
+        run: dart format --output=none --set-exit-if-changed lib test tool
+      - name: Анализ кода
+        if: ${{ !cancelled() }}
+        run: flutter analyze --no-pub
+      - name: Тесты, слои FSD и покрытие
+        if: ${{ !cancelled() }}
+        run: |
+          flutter test --no-pub --coverage --reporter=expanded
+          dart run tool/coverage.dart

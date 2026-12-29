@@ -3,17 +3,19 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:secretary_app/models.dart';
-import 'package:secretary_app/attachment_save.dart';
-
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:secretary_app/api.dart';
-import 'package:secretary_app/client_storage.dart';
-import 'package:secretary_app/main.dart';
+import 'package:secretary_app/app/app.dart';
+import 'package:secretary_app/entities/email/api/email_dto.dart';
+import 'package:secretary_app/entities/email/api/http_email_repository.dart';
+import 'package:secretary_app/entities/email/email.dart';
+import 'package:secretary_app/shared/api/api_client.dart';
+import 'package:secretary_app/shared/api/api_exception.dart';
+import 'package:secretary_app/shared/files/save_file_io.dart';
+import 'package:secretary_app/shared/storage/client_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _V053Gateway {
@@ -298,7 +300,7 @@ void main() {
             'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
         downloadable: true,
       );
-      final bytes = await api.downloadAttachment(51, att);
+      final bytes = await HttpEmailRepository(api).downloadAttachment(51, att);
       final directory = await Directory.systemTemp.createTemp('aisec-test-');
       addTearDown(() => directory.delete(recursive: true));
       final path = await saveInDirectory(directory, att.filename, bytes);
@@ -312,7 +314,7 @@ void main() {
         throwsFormatException,
       );
       await expectLater(
-        api.downloadAttachment(
+        HttpEmailRepository(api).downloadAttachment(
           51,
           EmailAttachment(
             id: 2,
@@ -352,7 +354,7 @@ void main() {
     final gateway = _V053Gateway();
     final messages = [
       for (final id in [51, 52, 53])
-        Email.fromJson({
+        emailFromJson({
           ...gateway.page1Emails.first,
           'id': id,
           'uid': 7,

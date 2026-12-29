@@ -1,17 +1,18 @@
-import 'package:cryptography/cryptography.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:secretary_app/client_storage.dart';
-
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:secretary_app/api.dart';
-import 'package:secretary_app/draft_store.dart';
-import 'package:secretary_app/main.dart';
+import 'package:secretary_app/app/app.dart';
+import 'package:secretary_app/entities/email/api/draft_store.dart';
+import 'package:secretary_app/entities/session/api/http_auth_repository.dart';
+import 'package:secretary_app/shared/api/api_client.dart';
+import 'package:secretary_app/shared/api/api_exception.dart';
+import 'package:secretary_app/shared/storage/client_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Stateful mock Core server covering all v0.5.0 endpoints for end-to-end UX widget tests.
@@ -515,7 +516,7 @@ void main() {
       ]) {
         api.baseUrl = url;
         await expectLater(
-          api.login('alice', 'fixture'),
+          HttpAuthRepository(api).signIn(login: 'alice', password: 'fixture'),
           throwsA(isA<ApiException>()),
         );
       }
@@ -612,7 +613,7 @@ void main() {
     final reply = Completer<http.Response>();
     final api = ApiClient(httpClient: MockClient((_) => reply.future))
       ..token = 'old';
-    final call = api.me();
+    final call = HttpAuthRepository(api).identify();
     api.token = 'new';
     reply.complete(http.Response('{}', 401));
     await expectLater(call, throwsA(isA<ApiException>()));
