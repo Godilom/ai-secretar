@@ -88,6 +88,7 @@ ThemeData buildTheme(Brightness brightness) {
       labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
       labelTextStyle: WidgetStateProperty.resolveWith(
         (states) => TextStyle(
+          fontFamily: bodyFont,
           fontSize: 11.5,
           fontWeight: states.contains(WidgetState.selected)
               ? FontWeight.w700
@@ -108,11 +109,13 @@ ThemeData buildTheme(Brightness brightness) {
         size: 20,
       ),
       selectedLabelTextStyle: TextStyle(
+        fontFamily: bodyFont,
         color: scheme.primary,
         fontWeight: FontWeight.w600,
         fontSize: 13,
       ),
       unselectedLabelTextStyle: TextStyle(
+        fontFamily: bodyFont,
         color: scheme.onSurfaceVariant,
         fontWeight: FontWeight.w500,
         fontSize: 13,

@@ -222,6 +222,9 @@ class _AccountsScreenState extends State<AccountsScreen> {
           if (compact)
             IconButton.filled(
               tooltip: _s.add,
+              style: IconButton.styleFrom(
+                foregroundColor: Theme.of(context).colorScheme.onPrimary,
+              ),
               onPressed: () => _openEditor(),
               icon: const Icon(Icons.add, size: 20),
             )

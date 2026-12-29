@@ -14,6 +14,7 @@ class AdaptiveWorkspaceScaffold extends StatelessWidget {
     required this.selectedIndex,
     required this.onSelectIndex,
     required this.pages,
+    required this.pagesKey,
     required this.s,
     required this.login,
     required this.settings,
@@ -26,6 +27,7 @@ class AdaptiveWorkspaceScaffold extends StatelessWidget {
   final int selectedIndex;
   final ValueChanged<int> onSelectIndex;
   final List<Widget> pages;
+  final GlobalKey pagesKey;
   final S s;
   final String login;
   final UserSettings settings;
@@ -268,7 +270,11 @@ class AdaptiveWorkspaceScaffold extends StatelessWidget {
               ),
             ),
             Expanded(
-              child: IndexedStack(index: selectedIndex, children: pages),
+              child: IndexedStack(
+                key: pagesKey,
+                index: selectedIndex,
+                children: pages,
+              ),
             ),
           ],
         ),
@@ -276,7 +282,11 @@ class AdaptiveWorkspaceScaffold extends StatelessWidget {
     }
 
     return Scaffold(
-      body: IndexedStack(index: selectedIndex, children: pages),
+      body: IndexedStack(
+        key: pagesKey,
+        index: selectedIndex,
+        children: pages,
+      ),
       bottomNavigationBar: Container(
         decoration: BoxDecoration(
           border: Border(top: BorderSide(color: scheme.outlineVariant)),

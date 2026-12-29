@@ -440,7 +440,9 @@ class _JobsScreenState extends State<JobsScreen> {
                       segments: [
                         ButtonSegment(
                           value: false,
-                          icon: const Icon(Icons.work_outline, size: 16),
+                          icon: MediaQuery.sizeOf(context).width < 420
+                              ? null
+                              : const Icon(Icons.work_outline, size: 16),
                           label: Text(
                             _s.t('Задачи', 'Jobs'),
                             maxLines: 1,
@@ -449,7 +451,9 @@ class _JobsScreenState extends State<JobsScreen> {
                         ),
                         ButtonSegment(
                           value: true,
-                          icon: const Icon(Icons.outbox_outlined, size: 16),
+                          icon: MediaQuery.sizeOf(context).width < 420
+                              ? null
+                              : const Icon(Icons.outbox_outlined, size: 16),
                           label: Text(
                             '${_s.t("Доставки Outbox", "Outbox")} (${_deliveries.length})',
                             maxLines: 1,

@@ -46,6 +46,7 @@ class WorkspaceShell extends StatefulWidget {
 }
 
 class _WorkspaceShellState extends State<WorkspaceShell> {
+  final _pagesKey = GlobalKey();
   int _tab = 0;
   int _waitingCount = 0;
   int _urgentCount = 0;
@@ -273,6 +274,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       selectedIndex: _tab,
       onSelectIndex: (i) => setState(() => _tab = i),
       pages: pages,
+      pagesKey: _pagesKey,
       s: s,
       login: widget.login,
       settings: widget.settings,
