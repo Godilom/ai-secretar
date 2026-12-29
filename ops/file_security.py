@@ -1,6 +1,7 @@
 """Restrict explicit managed files/directories to the current OS account."""
 from contextlib import contextmanager
 import os
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -45,23 +46,34 @@ def acquire_db_lock(db_path):
 
 
 def protect(path, directory=False):
-    path = Path(path)
-    if path.is_symlink() or path.is_junction() or not (path.is_dir() if directory else path.is_file()):
-        raise ValueError("Expected a regular managed path")
-    if os.name != "nt":
-        path.chmod(0o700 if directory else 0o600)
-        if path.stat().st_mode & 0o077:
-            raise RuntimeError("Could not restrict managed permissions")
+    protect_many([(path, directory)])
+
+
+def protect_many(entries):
+    """Keep the same ACL checks with one PowerShell startup per group."""
+    batch = []
+    for path, directory in entries:
+        path = Path(path)
+        if path.is_symlink() or path.is_junction() or not (path.is_dir() if directory else path.is_file()):
+            raise ValueError("Expected a regular managed path")
+        if os.name != "nt":
+            path.chmod(0o700 if directory else 0o600)
+            if path.stat().st_mode & 0o077:
+                raise RuntimeError("Could not restrict managed permissions")
+        else:
+            batch.append(dict(path=str(path.resolve()), directory=directory))
+    if not batch:
         return
     # Build a protected DACL with one explicit identity. Use a literal path
     # supplied via an environment variable, never interpolate a shell command.
     # Supports both PowerShell 7 (.NET FileSystemAclExtensions) and Windows PowerShell 5.1.
-    env = dict(os.environ, AISEC_ACL_PATH=str(path.resolve()), AISEC_ACL_DIRECTORY="1" if directory else "0")
+    env = dict(os.environ, AISEC_ACL_PATHS=json.dumps(batch))
     command = r"""
 $ErrorActionPreference='Stop'
 $account=[System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$p=$env:AISEC_ACL_PATH
-$isDir=$env:AISEC_ACL_DIRECTORY -eq '1'
+foreach($item in (ConvertFrom-Json -InputObject $env:AISEC_ACL_PATHS)){
+$p=$item.path
+$isDir=$item.directory
 $acl=if($isDir){[System.Security.AccessControl.DirectorySecurity]::new()}else{[System.Security.AccessControl.FileSecurity]::new()}
 $acl.SetAccessRuleProtection($true,$false)
 $inheritance=if($isDir){[System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'}else{[System.Security.AccessControl.InheritanceFlags]::None}
@@ -76,6 +88,7 @@ if($ext){
 }
 $after=Get-Acl -LiteralPath $p
 if(!$after.AreAccessRulesProtected -or $after.Access.Count -ne 1 -or $after.Access[0].IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -ne $account.Value){throw 'ACL verification failed'}
+}
 """
     subprocess.run([shutil.which("pwsh") or "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command], env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

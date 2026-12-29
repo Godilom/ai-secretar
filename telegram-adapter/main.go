@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -162,6 +164,7 @@ func runAdapter() error {
 	initCancel()
 
 	// HTTP health/readiness/operator diagnostics server (never exposes secrets).
+	var pollingStopped atomic.Bool
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, r *http.Request) {
 		writeAdapterJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -186,6 +189,7 @@ func runAdapter() error {
 			"proxy_mode":            cfg.Proxy.Mode,
 			"proxy_target":          cfg.Proxy.RedactedURL(),
 			"telegram_reachable":    healthy,
+			"polling_stopped":       pollingStopped.Load(),
 			"bot_username":          botUser,
 			"last_telegram_error":   lastErr,
 			"last_telegram_check":   lastCheck.Format(time.RFC3339),
@@ -211,10 +215,19 @@ func runAdapter() error {
 	}
 
 	// Background loop 1: Telegram long-polling with exponential backoff & retry_after.
-	go runUpdatePoller(ctx, db, tgClient, bot, cfg.PollTimeout)
+	var loops sync.WaitGroup
+	loops.Go(func() {
+		defer pollingStopped.Store(true)
+		runUpdatePoller(ctx, db, tgClient, bot, cfg.PollTimeout)
+	})
 
 	// Background loop 2: Core outbox sync & notification delivery worker + SQLite retention.
-	go runOutboxLoop(ctx, db, outbox)
+	loops.Go(func() { runOutboxLoop(ctx, db, outbox) })
+	// Stop both SQLite users before closing their database, including on Serve error.
+	defer func() {
+		cancel()
+		loops.Wait()
+	}()
 
 	serveErr := make(chan error, 1)
 	go func() {

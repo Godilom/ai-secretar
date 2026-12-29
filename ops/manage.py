@@ -1,20 +1,16 @@
 """Manage a single local AI Secretary instance, its snapshots and checks."""
 import argparse
-from contextlib import ExitStack
 from datetime import datetime
 import os
 from pathlib import Path
 import secrets
 import hashlib
 import csv
-import ssl
-from file_security import protect, require_space
+from file_security import protect, protect_many, require_space
 import shutil
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -133,9 +129,7 @@ def build_web(args):
          "--dart-define=API_URL=", "--output", str(args.web_dir)], ROOT / "app")
 
 
-def supervise(args):
-    lock = args.instance / "supervisor.pid"
-    stopped = args.instance / "stop"
+def service_configs(args, stopped):
     env = instance_env(args, stopped)
     # Only a new native instance may expose the local first-owner flow.
     env.pop("LOCAL_OWNER_SETUP", None)
@@ -151,8 +145,11 @@ def supervise(args):
         (args.instance / "telegram").mkdir(parents=True, exist_ok=True)
         protect(args.instance / "telegram", directory=True)
         configs["telegram"] = (args.instance / "telegram", [str(bins["telegram"])])
+    agent_python = venv_python()
+    if not agent_python.is_file() and sys.prefix != sys.base_prefix:
+        agent_python = Path(sys.executable)
     configs["agent"] = (
-        ROOT / "agent", [str(venv_python()), str(ROOT / "ops" / "agent_runner.py")]
+        ROOT / "agent", [str(agent_python), str(ROOT / "ops" / "agent_runner.py")]
     )
     env["PYTHONPATH"] = str(ROOT / "agent")
     legacy_credentials = {"BOT_EMAIL", "BOT_APP_PASSWORD", "TELEGRAM_CHAT_ID"}
@@ -179,53 +176,7 @@ def supervise(args):
             service_envs[name]={k:v for k,v in env.items() if k in allowed}
             continue
         service_envs[name] = {key: value for key, value in env.items() if key not in excluded}
-    for cwd, command in configs.values():
-        if not Path(command[0]).is_file():
-            raise FileNotFoundError("Run setup and build before starting the supervisor")
-    with lock.open("x", encoding="ascii") as marker:
-        marker.write(str(os.getpid()))
-    children = {}
-    started_at = {}
-    try:
-        stopped.unlink(missing_ok=True)
-        with ExitStack() as stack:
-            logs = {name: stack.enter_context(
-                (args.instance / f"{name}.log").open("ab", buffering=0)
-            ) for name in configs}
-            try:
-                while not stopped.exists():
-                    for name, (cwd, command) in configs.items():
-                        process = children.get(name)
-                        if process is not None and process.poll() is None:
-                            continue
-                        if process is not None:
-                            uptime = time.monotonic() - started_at.get(name, time.monotonic())
-                            ts = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
-                            logs[name].write(
-                                f"[{ts}] Supervisor: child={name} pid={process.pid} exited code={process.returncode} uptime={uptime:.1f}s stop_file={stopped.exists()}\n".encode()
-                            )
-                        child = subprocess.Popen(
-                            command, cwd=cwd, env=service_envs[name], stdin=subprocess.DEVNULL,
-                            stdout=logs[name], stderr=subprocess.STDOUT,
-                        )
-                        children[name] = child
-                        started_at[name] = time.monotonic()
-                    if (args.instance / "setup.pending").is_file() and reachable(args, "/readyz"):
-                        (args.instance / "setup.pending").unlink(missing_ok=True)
-                        (args.instance / "setup.code").unlink(missing_ok=True)
-                    time.sleep(2)
-            finally:
-                stopped.touch()
-                deadline = time.monotonic() + 45
-                for name, process in children.items():
-                    try:
-                        process.wait(timeout=max(0, deadline - time.monotonic()))
-                    except subprocess.TimeoutExpired:
-                        logs[name].write(b"Supervisor: force stop after shutdown deadline\n")
-                        process.kill()
-                        process.wait()
-    finally:
-        lock.unlink()
+    return configs, service_envs
 
 
 def fresh_instance(args):
@@ -248,23 +199,19 @@ def write_setup_code(path):
     path.write_text(secrets.token_urlsafe(24), encoding="ascii")
 
 
-def start(args):
-    protect(args.config)
-    protect(args.instance, directory=True)
+def prepare(args):
+    entries = [(args.instance, True), (args.config, False)]
     conf = settings(args.config)
-    for name in ("MAIL_KEYRING_FILE","TLS_KEY_FILE","TLS_CERT_FILE","TLS_CA_FILE"):
+    for name in ("MAIL_KEYRING_FILE", "TLS_KEY_FILE", "TLS_CERT_FILE", "TLS_CA_FILE"):
         if conf.get(name):
-            path = Path(conf[name])
-            if not path.is_absolute():
-                raise ValueError(f"{name} requires absolute path")
-            protect(path)
-    for label in MODULES:
-        protect(args.instance / label, directory=True)
-        for path in (args.instance / label).iterdir():
-            if path.is_file() and not path.is_symlink():
-                protect(path)
-    for path in args.instance.glob("*.log"):
-        protect(path)
+            entries.append((Path(conf[name]), False))
+    for label in (*MODULES, "telegram"):
+        directory = args.instance / label
+        if directory.exists():
+            entries.append((directory, True))
+            entries.extend((path, False) for path in directory.iterdir() if path.is_file())
+    entries.extend((path, False) for path in args.instance.glob("*.log"))
+    protect_many(entries)
     pending = args.instance / "setup.pending"
     if fresh_instance(args):
         pending.touch(exist_ok=True)
@@ -275,57 +222,8 @@ def start(args):
         raise ValueError("Create the owner or restore a copy on this instance first")
     if not (args.web_dir / "index.html").is_file():
         build_web(args)
-    build(args)
-    command = [sys.executable, str(Path(__file__).resolve()), "--instance", str(args.instance),
-               "--config", str(args.config), "--web-dir", str(args.web_dir), "supervise"]
-    with (args.instance / "supervisor.log").open("ab") as log:
-        options = {"creationflags": subprocess.DETACHED_PROCESS} if WINDOWS else {"start_new_session": True}
-        process = subprocess.Popen(command, stdout=log, stderr=log, stdin=subprocess.DEVNULL, **options)
-    for _ in range(30):
-        if process.poll() is not None:
-            raise RuntimeError("Supervisor failed to start. Consult supervisor.log")
-        if (args.instance / "supervisor.pid").exists() and reachable(args, "/readyz"):
-            pending.unlink(missing_ok=True)
-            (args.instance / "setup.code").unlink(missing_ok=True)
-            print("Core ready. Run status to inspect non-blocking integrations.")
-            return
-        if fresh and (args.instance / "supervisor.pid").exists() and reachable(args, "/api/setup/status"):
-            print("Open the local app. Setup code valid for 15 minutes is in", args.instance / "setup.code")
-            return
-        time.sleep(0.5)
-    (args.instance / "stop").touch()
-    raise RuntimeError("Core readiness not reached. Check logs. Shutdown requested.")
-
-
-def stop(args):
-    marker = args.instance / "supervisor.pid"
-    if not marker.exists():
-        print("Native instance is stopped")
-        return
-    (args.instance / "stop").touch()
-    for _ in range(96):
-        if not marker.exists():
-            print("Native instance stopped")
-            return
-        time.sleep(0.5)
-    raise RuntimeError("Shutdown deadline exceeded. Check the instance supervisor and logs")
-
-
-def url(args, route):
-    origin = settings(args.config).get("PUBLIC_HTTPS_ORIGIN")
-    if origin and settings(args.config).get("TLS_CERT_FILE"): return origin+route
-    return "http://127.0.0.1:" + settings(args.config).get("WEB_PORT", "8080") + route
-
-
-def reachable(args, route):
-    try:
-        conf=settings(args.config)
-        context=ssl.create_default_context(cafile=conf.get("TLS_CA_FILE") or None)
-        context.minimum_version=ssl.TLSVersion.TLSv1_2
-        with urllib.request.urlopen(url(args, route), timeout=2,context=context) as response:
-            return response.status == 200
-    except (OSError, urllib.error.URLError):
-        return False
+    if not binaries(args.instance)["core"].is_file():
+        build(args)
 
 
 def required_python_tests():
@@ -372,9 +270,24 @@ def main():
     restore = commands.add_parser("restore")
     restore.add_argument("snapshot", type=Path)
     restore.add_argument("--key-file", type=Path, required=True)
+    for name in ("restart", "health"):
+        commands.add_parser(name)
     args = parser.parse_args()
     for field in ("config", "instance", "web_dir"):
         setattr(args, field, getattr(args, field).resolve())
+    if args.action in {"start", "restart", "supervise", "stop", "doctor", "status", "health"}:
+        import runtime
+        return runtime.command(args)
+    if args.action in {"build", "owner", "add-user", "rotate-credentials", "reset-password", "backup"}:
+        import runtime
+        args.instance.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with runtime.exclusive(args.instance / "command"):
+            runtime.ensure_idle(args.instance)
+            return execute(args)
+    return execute(args)
+
+
+def execute(args):
     action = args.action
     if action in {"start", "supervise", "rotate-credentials", "backup"}:
         require_restore_config(args)
@@ -392,13 +305,6 @@ def main():
               .replace("CALENDAR_API_KEY=\n", f"CALENDAR_API_KEY={secrets.token_hex(32)}\n")
               .replace("MAIL_CREDENTIALS_KEY=\n", f"MAIL_CREDENTIALS_KEY={secrets.token_hex(32)}\n")
               .replace("TELEGRAM_SERVICE_KEY=\n", f"TELEGRAM_SERVICE_KEY={secrets.token_hex(32)}\n"))
-    elif action == "doctor":
-        print(sys.version.split()[0])
-        for tool in ("go", "flutter", "docker", "ollama"):
-            print(f"{tool}: {'found' if shutil.which(tool) else 'missing'}")
-        if shutil.which("docker"):
-            result = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"], capture_output=True)
-            print("Docker engine:", "available" if result.returncode == 0 else "unavailable")
     elif action == "rotate-credentials":
         if (args.instance / "supervisor.pid").exists():
             raise ValueError("Stop instance before rotating credentials")
@@ -413,7 +319,7 @@ def main():
         run([str(venv_python()), "-m", "pip", "install", "--require-hashes",
              "-r", str(ROOT / "agent/requirements.lock.txt")])
         run([str(venv_python()), "-m", "pip", "check"])
-    elif action in {"start", "build", "owner", "reset-password", "add-user"}:
+    elif action in {"build", "owner", "reset-password", "add-user"}:
         if (args.instance / "supervisor.pid").exists():
             raise ValueError("Stop the native instance first")
         for label in MODULES:
@@ -421,9 +327,7 @@ def main():
         protect(args.instance,directory=True)
         for label in MODULES:
             protect(args.instance/label,directory=True)
-        if action == "start":
-            start(args)
-        elif action == "build":
+        if action == "build":
             build(args)
         else:
             build(args)
@@ -443,16 +347,6 @@ def main():
     elif action == "build-web":
         args.web_dir.parent.mkdir(parents=True, exist_ok=True)
         build_web(args)
-    elif action == "supervise":
-        supervise(args)
-    elif action == "stop":
-        stop(args)
-    elif action == "status":
-        conf=settings(args.config)
-        context=ssl.create_default_context(cafile=conf.get("TLS_CA_FILE") or None)
-        context.minimum_version=ssl.TLSVersion.TLSv1_2
-        with urllib.request.urlopen(url(args, "/api/status"), timeout=5,context=context) as response:
-            print(response.read().decode())
     elif action == "logs":
         from collections import deque
         for path in sorted(args.instance.glob("*.log")):
