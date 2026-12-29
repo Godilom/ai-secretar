@@ -134,6 +134,8 @@ Python 3.13 (`ollama==0.6.3`, `fastapi==0.162.0`, `uvicorn==0.54.0`, `python-dot
 
 Flutter 3.50.0 / Dart ^3.14.0 (`material_ui ^1.1.0`, `http ^1.6.0`, `shared_preferences ^2.5.6`, `flutter_local_notifications ^23.0.2`). Целевые платформы: Web, Desktop (Windows), Android.
 
+> Таблица описывает приложение до перехода на FSD. Нынешнее устройство — в [app/README.md](../app/README.md).
+
 | Файл | Ответственность |
 |---|---|
 | `lib/main.dart` | `SecretaryApp`: восстановление сессии (Web только в памяти, native в `SharedPreferences`), загрузка серверных `UserSettings`, живые `themeMode` и `locale`, `_OfflineSessionScreen` |
