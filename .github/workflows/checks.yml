@@ -1,0 +1,104 @@
+name: Local stack checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  go:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [go-gateway, calendar-mcp, telegram-adapter]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: ${{ matrix.component }}/go.sum
+      - name: Go tests
+        run: python3 ops/required_tests.py go "${{ matrix.component }}"
+      - name: Linux Race Detector
+        if: ${{ !cancelled() }}
+        run: python3 ops/required_tests.py go "${{ matrix.component }}" --race
+      - name: Go vet and build
+        if: ${{ !cancelled() }}
+        working-directory: ${{ matrix.component }}
+        run: |
+          go vet ./...
+          go build -trimpath .
+      - name: Go vulnerability scan
+        if: ${{ !cancelled() }}
+        working-directory: ${{ matrix.component }}
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+  python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13.0'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: |
+            go-gateway/go.sum
+            calendar-mcp/go.sum
+      - name: Install and check locked dependencies
+        id: deps
+        run: |
+          python -m venv /tmp/secretary-agent
+          /tmp/secretary-agent/bin/pip install --require-hashes -r agent/requirements.lock.txt
+          /tmp/secretary-agent/bin/pip check
+          /tmp/secretary-agent/bin/python -m compileall -q agent ops
+      - name: Ops and protected recovery
+        run: /tmp/secretary-agent/bin/python ops/required_tests.py ops
+      - name: Python Agent
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: /tmp/secretary-agent/bin/python ops/required_tests.py agent
+      - name: Python vulnerability scan
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: |
+          python -m pip install 'pip-audit==2.10.0'
+          pip-audit --path /tmp/secretary-agent/lib/python3.13/site-packages
+  windows-dpapi:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13.0'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+      - working-directory: app
+        run: flutter pub get --enforce-lockfile
+      - name: Windows DPAPI recovery
+        run: python ops/required_tests.py dpapi
+  client-and-compose:
+    runs-on: ubuntu-24.04
+    env:
+      FLUTTER_VERSION: '3.50.0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13.0'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - working-directory: app
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+      - name: Flutter platform-independent tests
+        run: python ops/required_tests.py flutter
+      - working-directory: app
+        run: flutter build web --no-pub --no-web-resources-cdn --dart-define=API_URL= --output ../.local/web
+      - run: python ops/compose_smoke.py
+      - if: github.event_name == 'workflow_dispatch'
+        working-directory: app
+        run: |
+          sdkmanager 'platforms;android-37'
+          flutter build apk --debug --no-pub --target-platform android-arm64

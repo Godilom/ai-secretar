@@ -27,14 +27,27 @@ type Notifier interface {
 
 // App — всё, что нужно действиям. Пустые поля значат «не настроено».
 type App struct {
-	AgentURL string
-	AgentKey string // AGENT_API_KEY — пропуск к агенту
-	Mailer   ReplySender
-	Calendar *CalendarClient
-	Notify   Notifier
-	Events   *EventHub // лента для приложения: смена статусов попадает туда сразу
+	RuntimeContext   context.Context
+	AgentURL         string
+	AgentKey         string // AGENT_API_KEY — пропуск к агенту
+	Mailer           ReplySender
+	SendOwnedMail    func(context.Context, mailAccount, mailPreview) error
+	Secrets          *secretBox
+	ConnectionTester AccountConnectionTester
+	SyncService      *MailSyncService
+	SentChecker      SentFolderChecker
+	Analyzer         MailAnalyzer
+	Calendar         *CalendarClient
+	ScopedCalendar   ScopedCalendarService
+	Notify           Notifier
+	Events           *EventHub       // legacy global hub (never wired to HTTP routes)
+	ScopedEvents     *ScopedEventHub // owner-isolated volatile live stream (durable outbox is v0.4.0)
+	Jobs             *jobQueue
+	outboxStore      *durableOutbox
+	Outbox           OutboxWriter // nil until durable outbox in v0.4.0
 
-	wg sync.WaitGroup // фоновые задачи — чтобы тесты могли их дождаться
+	operations accountOperationSet
+	wg         sync.WaitGroup // фоновые задачи — чтобы тесты могли их дождаться
 }
 
 var (

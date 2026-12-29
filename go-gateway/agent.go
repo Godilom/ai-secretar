@@ -2,24 +2,50 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Модель на CPU думает до минуты, а граф может сделать до 3 попыток — даём с запасом
-var agentHTTP = &http.Client{Timeout: 5 * time.Minute}
+var agentHTTP = &http.Client{
+	Timeout: 5 * time.Minute,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 type draftRequest struct {
-	UID     uint32 `json:"uid"`
-	Sender  string `json:"sender"`
-	Subject string `json:"subject"`
-	Body    string `json:"body"`
+	UID             int64  `json:"uid"`
+	Sender          string `json:"sender"`
+	Subject         string `json:"subject"`
+	Body            string `json:"body"`
+	Timezone        string `json:"timezone,omitempty"`
+	Language        string `json:"language,omitempty"`
+	ReferenceTime   string `json:"reference_time,omitempty"`
+	ReplyTone       string `json:"reply_tone,omitempty"`
+	ExtractMeetings *bool  `json:"extract_meetings,omitempty"`
+}
+
+func applyOwnerSignature(draft, signature string) string {
+	draft = strings.TrimSpace(draft)
+	sig := strings.TrimSpace(signature)
+	if sig == "" || draft == "" || strings.HasSuffix(draft, sig) {
+		return draft
+	}
+	combined := draft + "\n\n" + sig
+	if utf8.RuneCountInString(combined) > 5000 {
+		return draft
+	}
+	return combined
 }
 
 type draftResponse struct {
-	UID          uint32        `json:"uid"`
+	UID          int64         `json:"uid"`
 	Draft        string        `json:"draft"`
 	Attempts     int           `json:"attempts"`
 	Problems     string        `json:"problems"`
@@ -37,17 +63,48 @@ type draftMeeting struct {
 // requestDraft просит Python-агента (LangGraph) написать черновик ответа.
 // apiKey — общий секрет AGENT_API_KEY: без него агент не отвечает никому, кроме шлюза.
 func requestDraft(agentURL, apiKey string, e StoredEmail) (draftResponse, error) {
-	body, err := json.Marshal(draftRequest{
-		UID:     e.UID,
-		Sender:  e.From,
-		Subject: e.Subject,
-		Body:    e.Body,
+	return requestAgentDraft(context.Background(), agentURL, apiKey, "/draft", draftRequest{UID: int64(e.UID), Sender: e.From, Subject: e.Subject, Body: e.Body})
+}
+
+func requestScopedDraft(agentURL, apiKey string, message scopedMessage, settings userSettings) (draftResponse, error) {
+	return requestScopedDraftCtx(context.Background(), agentURL, apiKey, message, settings)
+}
+
+func requestScopedDraftCtx(ctx context.Context, agentURL, apiKey string, message scopedMessage, settings userSettings) (draftResponse, error) {
+	tz := settings.Timezone
+	if tz == "" {
+		tz = "Europe/Moscow"
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		loc = time.UTC
+		tz = "UTC"
+	}
+	lang := settings.Language
+	if lang == "" {
+		lang = "ru"
+	}
+	extractMeetings := settings.Automation.ExtractMeetings
+	return requestAgentDraft(ctx, agentURL, apiKey, "/draft/scoped", draftRequest{
+		UID:             message.ID,
+		Sender:          message.From,
+		Subject:         message.Subject,
+		Body:            message.Body,
+		Timezone:        tz,
+		Language:        lang,
+		ReferenceTime:   time.Now().In(loc).Format(time.RFC3339),
+		ReplyTone:       settings.AI.ReplyTone,
+		ExtractMeetings: &extractMeetings,
 	})
+}
+
+func requestAgentDraft(ctx context.Context, agentURL, apiKey, path string, input draftRequest) (draftResponse, error) {
+	body, err := json.Marshal(input)
 	if err != nil {
 		return draftResponse{}, err
 	}
 
-	req, err := http.NewRequest(http.MethodPost, agentURL+"/draft", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, agentURL+path, bytes.NewReader(body))
 	if err != nil {
 		return draftResponse{}, err
 	}

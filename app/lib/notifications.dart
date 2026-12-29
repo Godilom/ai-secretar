@@ -13,6 +13,7 @@ class SystemNotifications {
 
   final _plugin = FlutterLocalNotificationsPlugin();
   bool _ready = false;
+  bool _initAttempted = false;
 
   /// Нажали на уведомление — открыть это письмо
   void Function(int uid)? onTap;
@@ -26,7 +27,8 @@ class SystemNotifications {
       >();
 
   Future<void> init() async {
-    if (!supported || _ready) return;
+    if (!supported || _ready || _initAttempted) return;
+    _initAttempted = true;
     try {
       final ok = await _plugin.initialize(
         settings: const InitializationSettings(
@@ -40,7 +42,7 @@ class SystemNotifications {
       );
       _ready = ok ?? false;
       // Android 13+: разрешение спрашиваем сразу. В браузере так нельзя — только по кнопке (см. askPermission)
-      if (!kIsWeb) {
+      if (!kIsWeb && _ready) {
         await _plugin
             .resolvePlatformSpecificImplementation<
               AndroidFlutterLocalNotificationsPlugin
@@ -48,7 +50,10 @@ class SystemNotifications {
             ?.requestNotificationsPermission();
       }
     } catch (e) {
-      debugPrint('Уведомления не включились: $e');
+      // Headless widget tests do not register platform notification plugins.
+      if (!e.toString().contains('LateInitializationError')) {
+        debugPrint('Уведомления не включились: $e');
+      }
     }
   }
 

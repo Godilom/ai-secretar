@@ -1,0 +1,1325 @@
+import 'dart:convert';
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../api.dart';
+import '../entities/mail/mail_presets.dart';
+import '../features/telegram/telegram_settings_section.dart';
+import '../l10n.dart';
+import '../models.dart';
+import '../ui.dart';
+
+/// Полный раздел настроек AI Secretary (14 функциональных категорий + Telegram).
+/// Каждый элемент управления связан с реальным серверным API Core.
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({
+    super.key,
+    required this.api,
+    required this.login,
+    required this.settings,
+    required this.accounts,
+    this.isActive = true,
+    required this.onSettingsChanged,
+    required this.onOpenAccounts,
+    required this.onOpenOnboarding,
+    required this.onLogout,
+    required this.onLogoutAll,
+    required this.onTokenUpdated,
+  });
+
+  final ApiClient api;
+  final String login;
+  final UserSettings settings;
+  final List<MailAccount> accounts;
+  final bool isActive;
+  final void Function(UserSettings settings) onSettingsChanged;
+  final VoidCallback onOpenAccounts;
+  final VoidCallback onOpenOnboarding;
+  final Future<void> Function() onLogout;
+  final Future<void> Function() onLogoutAll;
+  final Future<void> Function(String newToken) onTokenUpdated;
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  final _keyTelegram = GlobalKey();
+  final _keyNotifications = GlobalKey();
+  final _keySecurity = GlobalKey();
+  final _keyAi = GlobalKey();
+
+  late final _displayName = TextEditingController(
+    text: widget.settings.displayName,
+  );
+  late final _timezone = TextEditingController(text: widget.settings.timezone);
+  late final _syncInterval = TextEditingController(
+    text: widget.settings.defaultSyncIntervalSeconds.toString(),
+  );
+  late final _signature = TextEditingController(
+    text: widget.settings.signature,
+  );
+  late final _quietStart = TextEditingController(
+    text: widget.settings.quietHoursStart,
+  );
+  late final _quietEnd = TextEditingController(
+    text: widget.settings.quietHoursEnd,
+  );
+
+  final _curPass = TextEditingController();
+  final _newPass = TextEditingController();
+
+  bool _saving = false;
+  bool _tgBusy = false;
+  int _loadSeq = 0;
+  final Set<int> _revokingSessionIds = {};
+  List<SessionInfo> _sessions = const [];
+  BackupStatus? _backup;
+  Map<String, String> _systemStatus = const {};
+  TelegramStatus? _telegram;
+  TelegramLinkToken? _pendingTgToken;
+  String? _tgError;
+  String? _error;
+  String? _loadError;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAux();
+  }
+
+  @override
+  void didUpdateWidget(covariant SettingsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.isActive && widget.isActive) {
+      _loadAux();
+    }
+    if (oldWidget.settings.version != widget.settings.version) {
+      final prev = oldWidget.settings;
+      final next = widget.settings;
+      void sync(TextEditingController field, String before, String after) {
+        if (field.text == before) field.text = after;
+      }
+
+      sync(_displayName, prev.displayName, next.displayName);
+      sync(_timezone, prev.timezone, next.timezone);
+      sync(
+        _syncInterval,
+        prev.defaultSyncIntervalSeconds.toString(),
+        next.defaultSyncIntervalSeconds.toString(),
+      );
+      sync(_signature, prev.signature, next.signature);
+      sync(_quietStart, prev.quietHoursStart, next.quietHoursStart);
+      sync(_quietEnd, prev.quietHoursEnd, next.quietHoursEnd);
+    }
+  }
+
+  void _scrollToSection(GlobalKey key) {
+    final ctx = key.currentContext;
+    if (ctx != null) {
+      Scrollable.ensureVisible(
+        ctx,
+        duration: const Duration(milliseconds: 250),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _displayName.dispose();
+    _timezone.dispose();
+    _syncInterval.dispose();
+    _signature.dispose();
+    _quietStart.dispose();
+    _quietEnd.dispose();
+    _curPass.dispose();
+    _newPass.dispose();
+    super.dispose();
+  }
+
+  S get _s => S.fromLanguage(widget.settings.language);
+
+  Future<void> _loadAux() async {
+    final seq = ++_loadSeq;
+    final tokenAtStart = widget.api.token;
+    final failed = <String>[];
+    bool stillValid() =>
+        mounted && seq == _loadSeq && widget.api.token == tokenAtStart;
+
+    Future<void> fetch<T>(
+      String label,
+      Future<T> Function() load,
+      void Function(T) apply,
+    ) async {
+      if (!stillValid()) return;
+      try {
+        final value = await load();
+        if (stillValid()) apply(value);
+      } catch (_) {
+        failed.add(label);
+      }
+    }
+
+    await Future.wait([
+      fetch(
+        _s.t('настройки', 'settings'),
+        widget.api.settings,
+        widget.onSettingsChanged,
+      ),
+      fetch(
+        _s.t('сессии', 'sessions'),
+        widget.api.sessions,
+        (v) => setState(() => _sessions = v),
+      ),
+      fetch(
+        _s.t('резервное копирование', 'backup'),
+        widget.api.backupStatus,
+        (v) => setState(() => _backup = v),
+      ),
+      fetch(
+        _s.t('состояние системы', 'status'),
+        widget.api.systemStatus,
+        (v) => setState(() => _systemStatus = v),
+      ),
+      () async {
+        try {
+          final tg = await widget.api.telegramStatus();
+          if (stillValid()) {
+            setState(() {
+              _telegram = tg;
+              if (tg?.activeTokenExpiresAt == null) _pendingTgToken = null;
+              _tgError = null;
+            });
+          }
+        } on ApiException catch (e) {
+          if (stillValid()) setState(() => _tgError = e.message);
+        } catch (_) {
+          // Telegram integration is strictly optional; do not fail settings screen.
+        }
+      }(),
+    ]);
+
+    if (stillValid()) {
+      setState(
+        () => _loadError = failed.isEmpty
+            ? null
+            : "${_s.t('Не удалось обновить', 'Failed to refresh')} — ${failed.join(', ')}",
+      );
+    }
+  }
+
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _patch(Map<String, dynamic> body, {String? okMessage}) async {
+    if (_saving) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      final updated = await widget.api.updateSettings({
+        ...body,
+        'expected_version': widget.settings.version,
+      });
+      if (!mounted) return;
+      widget.onSettingsChanged(updated);
+      if (okMessage != null) _toast(okMessage);
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+      if (e.statusCode == 409) await _loadAux();
+      _toast(e.message);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _changePassword() async {
+    if (_saving) return;
+    if (_curPass.text.isEmpty || _newPass.text.runes.length < 10) {
+      _toast(
+        _s.t(
+          'Введите текущий пароль и новый пароль (минимум 10 символов)',
+          'Enter current password and a new password (min 10 characters)',
+        ),
+      );
+      return;
+    }
+    setState(() => _saving = true);
+    try {
+      final newToken = await widget.api.changePassword(
+        _curPass.text,
+        _newPass.text,
+      );
+      await widget.onTokenUpdated(newToken);
+      if (!mounted) return;
+      _curPass.clear();
+      _newPass.clear();
+      _toast(
+        _s.t(
+          'Пароль обновлён. Остальные сессии отозваны.',
+          'Password updated. Other sessions revoked.',
+        ),
+      );
+      await _loadAux();
+    } on ApiException catch (e) {
+      _toast(e.message);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _revokeSession(SessionInfo session) async {
+    if (session.current) {
+      await widget.onLogout();
+      return;
+    }
+    if (_revokingSessionIds.contains(session.id)) return;
+    setState(() => _revokingSessionIds.add(session.id));
+    try {
+      await widget.api.revokeSession(session.id);
+      _toast(_s.t('Сессия отозвана', 'Session revoked'));
+      if (mounted) await _loadAux();
+    } on ApiException catch (e) {
+      _toast(e.message);
+    } finally {
+      if (mounted) setState(() => _revokingSessionIds.remove(session.id));
+    }
+  }
+
+  Future<void> _exportBackupMetadata() async {
+    try {
+      final data = await widget.api.backupExport();
+      final pretty = const JsonEncoder.withIndent('  ').convert(data);
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(
+            _s.t(
+              'Экспорт конфигурации (без секретов)',
+              'Configuration Export (No Secrets)',
+            ),
+          ),
+          content: ResponsiveDialogContent(
+            maxWidth: 500,
+            child: SelectableText(
+              pretty,
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+            ),
+          ),
+          actions: [
+            TextButton.icon(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: pretty));
+                if (ctx.mounted) {
+                  Navigator.pop(ctx);
+                  _toast(
+                    _s.t(
+                      'JSON скопирован в буфер обмена',
+                      'JSON copied to clipboard',
+                    ),
+                  );
+                }
+              },
+              icon: const Icon(Icons.copy, size: 16),
+              label: Text(_s.t('Копировать JSON', 'Copy JSON')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(_s.close),
+            ),
+          ],
+        ),
+      );
+    } on ApiException catch (e) {
+      _toast(e.message);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final st = widget.settings;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final activeAccounts = widget.accounts.where((a) => !a.archived).toList();
+    final compact = MediaQuery.sizeOf(context).width < 430;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(_s.navSettings),
+        actions: [
+          IconButton(
+            tooltip: _s.refresh,
+            icon: const Icon(Icons.refresh),
+            onPressed: _loadAux,
+          ),
+          const SizedBox(width: 4),
+        ],
+      ),
+      body: CenteredContent(
+        child: RefreshIndicator(
+          onRefresh: _loadAux,
+          child: ListView(
+            padding: AppSpacing.pagePadding(context, bottom: 40),
+            children: [
+              // Quick section jump bar (inside main ListView so vertical Scrollable stays first)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    ActionChip(
+                      avatar: const Icon(Icons.send_outlined, size: 15),
+                      label: const Text('Telegram'),
+                      onPressed: () => _scrollToSection(_keyTelegram),
+                    ),
+                    ActionChip(
+                      avatar: const Icon(Icons.auto_awesome, size: 15),
+                      label: Text(_s.t('ИИ', 'AI')),
+                      onPressed: () => _scrollToSection(_keyAi),
+                    ),
+                    ActionChip(
+                      avatar: const Icon(
+                        Icons.notifications_outlined,
+                        size: 15,
+                      ),
+                      label: Text(_s.t('Уведомления', 'Notifications')),
+                      onPressed: () => _scrollToSection(_keyNotifications),
+                    ),
+                    ActionChip(
+                      avatar: const Icon(Icons.shield_outlined, size: 15),
+                      label: Text(_s.t('Безопасность', 'Security')),
+                      onPressed: () => _scrollToSection(_keySecurity),
+                    ),
+                  ],
+                ),
+              ),
+              if (_loadError != null) ...[
+                InlineAlert(
+                  message: _loadError!,
+                  actionLabel: _s.retry,
+                  onAction: _loadAux,
+                ),
+                const SizedBox(height: 12),
+              ],
+              if (_error != null) ...[
+                InlineAlert(message: _error!),
+                const SizedBox(height: 12),
+              ],
+
+              // 1. Профиль пользователя
+              SectionCard(
+                icon: Icons.person_outline,
+                title: _s.t('Профиль пользователя', 'User Profile'),
+                trailing: TextButton.icon(
+                  onPressed: widget.onOpenOnboarding,
+                  icon: const Icon(Icons.auto_fix_high, size: 16),
+                  label: Text(_s.t('Мастер настройки', 'Setup Wizard')),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${_s.t("Логин", "Login")}: ${widget.login}',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    ResponsiveFieldAction(
+                      field: TextField(
+                        controller: _displayName,
+                        decoration: InputDecoration(
+                          labelText: _s.t('Отображаемое имя', 'Display name'),
+                        ),
+                      ),
+                      action: FilledButton(
+                        onPressed: _saving
+                            ? null
+                            : () => _patch(
+                                {
+                                  'profile': {
+                                    'display_name': _displayName.text.trim(),
+                                  },
+                                },
+                                okMessage: _s.t(
+                                  'Профиль обновлён',
+                                  'Profile updated',
+                                ),
+                              ),
+                        child: Text(_s.save),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+
+              // 2. Внешний вид
+              SectionCard(
+                icon: Icons.palette_outlined,
+                title: _s.t('Внешний вид', 'Appearance'),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: SegmentedButton<String>(
+                    showSelectedIcon: false,
+                    segments: [
+                      ButtonSegment(
+                        value: 'system',
+                        icon: compact
+                            ? null
+                            : const Icon(Icons.brightness_auto, size: 16),
+                        label: Text(
+                          _s.t('Системная', 'System'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      ButtonSegment(
+                        value: 'light',
+                        icon: compact
+                            ? null
+                            : const Icon(Icons.light_mode_outlined, size: 16),
+                        label: Text(
+                          _s.t('Светлая', 'Light'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      ButtonSegment(
+                        value: 'dark',
+                        icon: compact
+                            ? null
+                            : const Icon(Icons.dark_mode_outlined, size: 16),
+                        label: Text(
+                          _s.t('Тёмная', 'Dark'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                    selected: {st.themeMode},
+                    onSelectionChanged: _saving
+                        ? null
+                        : (v) => _patch({
+                            'appearance': {'theme_mode': v.first},
+                          }),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+
+              // 3. Язык и регион
+              SectionCard(
+                icon: Icons.translate,
+                title: _s.t('Язык и регион', 'Language & Region'),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(
+                      width: double.infinity,
+                      child: SegmentedButton<String>(
+                        showSelectedIcon: false,
+                        segments: const [
+                          ButtonSegment(
+                            value: 'ru',
+                            label: Text(
+                              'Русский (ru)',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          ButtonSegment(
+                            value: 'en',
+                            label: Text(
+                              'English (en)',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                        selected: {
+                          st.language.toLowerCase().startsWith('en')
+                              ? 'en'
+                              : 'ru',
+                        },
+                        onSelectionChanged: _saving
+                            ? null
+                            : (v) => _patch(
+                                {'language': v.first},
+                                okMessage: v.first == 'en'
+                                    ? 'Language switched to English'
+                                    : 'Язык переключён на русский',
+                              ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      _s.t(
+                        'Применяется в интерфейсе, ответах ИИ-агента, событиях Outbox и ошибках календаря.',
+                        'Applied across UI, AI Agent drafts, Outbox events, and Calendar MCP responses.',
+                      ),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+
+              // 4. Часовой пояс
+              SectionCard(
+                icon: Icons.public,
+                title: _s.t('Часовой пояс', 'Timezone'),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final tz in commonTimezones.take(8))
+                          ChoiceChip(
+                            label: Text(tz),
+                            selected: st.timezone == tz,
+                            onSelected: _saving
+                                ? null
+                                : (_) {
+                                    _timezone.text = tz;
+                                    _patch(
+                                      {'timezone': tz},
+                                      okMessage: _s.t(
+                                        'Часовой пояс: $tz',
+                                        'Timezone updated: $tz',
+                                      ),
+                                    );
+                                  },
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    ResponsiveFieldAction(
+                      field: TextField(
+                        controller: _timezone,
+                        decoration: InputDecoration(
+                          labelText: _s.t('IANA-пояс', 'IANA timezone'),
+                        ),
+                      ),
+                      action: FilledButton(
+                        onPressed: _saving
+                            ? null
+                            : () => _patch(
+                                {'timezone': _timezone.text.trim()},
+                                okMessage: _s.t(
+                                  'Часовой пояс сохранён',
+                                  'Timezone saved',
+                                ),
+                              ),
+                        child: Text(_s.save),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+
+              // 5. Почтовые аккаунты
+              SectionCard(
+                icon: Icons.alternate_email,
+                title: _s.t('Почтовые аккаунты', 'Mail Accounts'),
+                trailing: FilledButton.tonal(
+                  onPressed: widget.onOpenAccounts,
+                  child: Text(_s.t('Управлять', 'Manage')),
+                ),
+                child: Text(
+                  _s.t(
+                    'Подключено: ${activeAccounts.isNotEmpty ? activeAccounts.length : st.accountsTotal} · Активных: ${activeAccounts.isNotEmpty ? activeAccounts.where((a) => a.enabled).length : st.accountsEnabled}',
+                    'Connected: ${activeAccounts.isNotEmpty ? activeAccounts.length : st.accountsTotal} · Enabled: ${activeAccounts.isNotEmpty ? activeAccounts.where((a) => a.enabled).length : st.accountsEnabled}',
+                  ),
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+
+              // 6. Синхронизация
+              SectionCard(
+                icon: Icons.sync,
+                title: _s.t('Синхронизация', 'Synchronization'),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final sec in [60, 120, 300, 900, 3600])
+                          ChoiceChip(
+                            label: Text(
+                              sec >= 3600
+                                  ? _s.t('1 ч', '1h')
+                                  : _s.t('${sec ~/ 60} мин', '${sec ~/ 60}m'),
+                            ),
+                            selected: st.defaultSyncIntervalSeconds == sec,
+                            onSelected: _saving
+                                ? null
+                                : (_) {
+                                    _syncInterval.text = sec.toString();
+                                    _patch({
+                                      'sync': {'default_interval_seconds': sec},
+                                    });
+                                  },
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    ResponsiveFieldAction(
+                      field: TextField(
+                        controller: _syncInterval,
+                        keyboardType: TextInputType.number,
+                        decoration: InputDecoration(
+                          labelText: _s.t(
+                            'Интервал по умолчанию (30–86400 сек)',
+                            'Default interval (30–86400 sec)',
+                          ),
+                        ),
+                      ),
+                      action: FilledButton(
+                        onPressed: _saving
+                            ? null
+                            : () {
+                                final sec = int.tryParse(
+                                  _syncInterval.text.trim(),
+                                );
+                                if (sec == null || sec < 30 || sec > 86400) {
+                                  _toast(
+                                    _s.t(
+                                      'Укажите целое число от 30 до 86400 секунд',
+                                      'Enter a whole number between 30 and 86400 seconds',
+                                    ),
+                                  );
+                                  return;
+                                }
+                                _patch(
+                                  {
+                                    'sync': {'default_interval_seconds': sec},
+                                  },
+                                  okMessage: _s.t(
+                                    'Интервал сохранён',
+                                    'Sync interval saved',
+                                  ),
+                                );
+                              },
+                        child: Text(_s.save),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+
+              // 7. AI-параметры
+              SectionCard(
+                key: _keyAi,
+                icon: Icons.auto_awesome,
+                title: _s.t('AI-параметры', 'AI Preferences'),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      _s.t(
+                        'Автоматический ИИ-анализ новых писем',
+                        'Auto-analyze incoming mail',
+                      ),
+                    ),
+                    value: st.autoAnalyze,
+                    onChanged: _saving
+                        ? null
+                        : (v) => _patch({
+                            'ai': {'auto_analyze': v},
+                          }),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    _s.t('Тон черновиков ответов', 'Reply draft tone'),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final tone in [
+                        ('neutral', _s.t('Нейтральный', 'Neutral')),
+                        ('formal', _s.t('Официальный', 'Formal')),
+                        ('friendly', _s.t('Дружелюбный', 'Friendly')),
+                        ('concise', _s.t('Краткий', 'Concise')),
+                      ])
+                        ChoiceChip(
+                          label: Text(tone.$2),
+                          selected: st.replyTone == tone.$1,
+                          onSelected: _saving
+                              ? null
+                              : (_) => _patch({
+                                  'ai': {'reply_tone': tone.$1},
+                                }),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  ResponsiveFieldAction(
+                    field: TextField(
+                      controller: _signature,
+                      minLines: 1,
+                      maxLines: 3,
+                      decoration: InputDecoration(
+                        labelText: _s.t(
+                          'Подпись к черновикам',
+                          'Reply signature',
+                        ),
+                        hintText: _s.t('С уважением, …', 'Best regards, …'),
+                      ),
+                    ),
+                    action: FilledButton(
+                      onPressed: _saving
+                          ? null
+                          : () => _patch(
+                              {
+                                'ai': {'signature': _signature.text.trim()},
+                              },
+                              okMessage: _s.t(
+                                'Подпись сохранена',
+                                'Signature saved',
+                              ),
+                            ),
+                      child: Text(_s.save),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+
+            // 8. Автоматизация
+            SectionCard(
+              icon: Icons.bolt_outlined,
+              title: _s.t('Автоматизация', 'Automation'),
+              child: Column(
+                children: [
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      _s.t(
+                        'Фоновая автосинхронизация почты',
+                        'Background auto-sync',
+                      ),
+                    ),
+                    subtitle: Text(
+                      _s.t(
+                        'Управляет постановкой задач sync планировщиком Core',
+                        'Controls whether Core scheduler enqueues periodic mail sync jobs',
+                      ),
+                    ),
+                    value: st.autoSyncEnabled,
+                    onChanged: _saving
+                        ? null
+                        : (v) => _patch({
+                            'automation': {'auto_sync_enabled': v},
+                          }),
+                  ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      _s.t(
+                        'Извлечение встреч при генерации черновика',
+                        'Extract meetings during drafting',
+                      ),
+                    ),
+                    value: st.extractMeetings,
+                    onChanged: _saving
+                        ? null
+                        : (v) => _patch({
+                            'automation': {'extract_meetings': v},
+                          }),
+                  ),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    leading: Icon(
+                      Icons.verified_user_outlined,
+                      color: statusColors(context, 'ok').$2,
+                    ),
+                    title: Text(
+                      _s.t(
+                        'Подтверждение перед отправкой: всегда включено',
+                        'Send confirmation: always enforced',
+                      ),
+                    ),
+                    subtitle: Text(
+                      _s.t(
+                        'ИИ никогда не отправляет письма без вашего подтверждения signed preview_token.',
+                        'AI never sends mail without your explicit signed preview_token confirmation.',
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+
+            // 9. Уведомления
+            SectionCard(
+              key: _keyNotifications,
+              icon: Icons.notifications_outlined,
+              title: _s.t('Уведомления', 'Notifications'),
+              child: Column(
+                children: [
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      _s.t('Уведомления включены', 'Notifications enabled'),
+                    ),
+                    value: st.notificationsEnabled,
+                    onChanged: _saving
+                        ? null
+                        : (v) => _patch({
+                            'notifications': {'enabled': v},
+                          }),
+                  ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      _s.t('Только срочные письма', 'Urgent emails only'),
+                    ),
+                    subtitle: Text(
+                      _s.t(
+                        'Применяется сервером при формировании Outbox-уведомлений',
+                        'Enforced server-side on Outbox event importance',
+                      ),
+                    ),
+                    value: st.urgentOnly,
+                    onChanged: (_saving || !st.notificationsEnabled)
+                        ? null
+                        : (v) => _patch({
+                            'notifications': {'urgent_only': v},
+                          }),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+
+            // 10. Тихие часы
+            SectionCard(
+              icon: Icons.bedtime_outlined,
+              title: _s.t('Тихие часы', 'Quiet Hours'),
+              child: Column(
+                children: [
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      _s.t('Включить тихие часы', 'Enable quiet hours'),
+                    ),
+                    subtitle: Text(
+                      _s.t(
+                        'По часовому поясу ${st.timezone} (поддерживается переход через полночь)',
+                        'Evaluated in ${st.timezone} (supports overnight ranges)',
+                      ),
+                    ),
+                    value: st.quietHoursEnabled,
+                    onChanged: _saving
+                        ? null
+                        : (v) => _patch({
+                            'notifications': {'quiet_hours_enabled': v},
+                          }),
+                  ),
+                  const SizedBox(height: 8),
+                  ResponsiveFieldAction(
+                    field: ResponsiveFieldPair(
+                      first: TextField(
+                        controller: _quietStart,
+                        decoration: InputDecoration(
+                          labelText: _s.t('Начало (ЧЧ:ММ)', 'Start (HH:MM)'),
+                        ),
+                      ),
+                      second: TextField(
+                        controller: _quietEnd,
+                        decoration: InputDecoration(
+                          labelText: _s.t('Конец (ЧЧ:ММ)', 'End (HH:MM)'),
+                        ),
+                      ),
+                    ),
+                    action: FilledButton(
+                      onPressed: _saving
+                          ? null
+                          : () {
+                              final hhmmRe = RegExp(
+                                r'^([01]\d|2[0-3]):[0-5]\d$',
+                              );
+                              final start = _quietStart.text.trim();
+                              final end = _quietEnd.text.trim();
+                              if (!hhmmRe.hasMatch(start) ||
+                                  !hhmmRe.hasMatch(end)) {
+                                _toast(
+                                  _s.t(
+                                    'Укажите время в формате ЧЧ:ММ (например, 22:00)',
+                                    'Enter time in HH:MM format (e.g. 22:00)',
+                                  ),
+                                );
+                                return;
+                              }
+                              _patch(
+                                {
+                                  'notifications': {
+                                    'quiet_hours_start': start,
+                                    'quiet_hours_end': end,
+                                  },
+                                },
+                                okMessage: _s.t(
+                                  'Тихие часы сохранены',
+                                  'Quiet hours saved',
+                                ),
+                              );
+                            },
+                      child: Text(_s.save),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+
+            // 10b. Telegram (изолированный микросервис)
+            TelegramSettingsSection(
+              key: _keyTelegram,
+              s: _s,
+              telegram: _telegram,
+              systemStatus: _systemStatus,
+              pendingToken: _pendingTgToken,
+              error: _tgError,
+              busy: _tgBusy,
+              onGenerateLink: _generateTelegramLink,
+              onUnlink: _unlinkTelegram,
+              onRefresh: _loadAux,
+              onToast: _toast,
+            ),
+            const SizedBox(height: 12),
+
+            // 11. Безопасность
+            SectionCard(
+              key: _keySecurity,
+              icon: Icons.shield_outlined,
+              title: _s.t('Безопасность', 'Security'),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _s.t(
+                      'Смена пароля немедленно отзывает все остальные сессии через auth_version.',
+                      'Changing your password immediately revokes all other sessions via auth_version.',
+                    ),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _curPass,
+                    obscureText: true,
+                    decoration: InputDecoration(
+                      labelText: _s.t('Текущий пароль', 'Current password'),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _newPass,
+                    obscureText: true,
+                    decoration: InputDecoration(
+                      labelText: _s.t(
+                        'Новый пароль (мин. 10 символов)',
+                        'New password (min 10 chars)',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  FilledButton.tonal(
+                    onPressed: _saving ? null : _changePassword,
+                    child: Text(_s.t('Обновить пароль', 'Update password')),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+
+            // 12. Сессии и устройства
+            SectionCard(
+              icon: Icons.devices_outlined,
+              title: _s.t('Сессии и устройства', 'Sessions & Devices'),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (_sessions.isEmpty)
+                    Text(
+                      _s.t('Текущая сессия активна', 'Current session active'),
+                      style: theme.textTheme.bodySmall,
+                    )
+                  else
+                    for (final sess in _sessions)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        dense: true,
+                        leading: Icon(
+                          sess.current ? Icons.verified : Icons.laptop_mac,
+                          size: 20,
+                        ),
+                        title: Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                sess.deviceLabel,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            if (sess.current) ...[
+                              const SizedBox(width: 8),
+                              Pill(
+                                label: _s.t('Текущая', 'Current'),
+                                bg: statusColors(context, 'ok').$1,
+                                fg: statusColors(context, 'ok').$2,
+                              ),
+                            ],
+                          ],
+                        ),
+                        subtitle: Text(
+                          '${_s.t("Создана", "Created")}: ${fullDate(sess.createdAt, isEn: _s.isEn)}\n${_s.t("Истекает", "Expires")}: ${fullDate(sess.expiresAt, isEn: _s.isEn)}',
+                        ),
+                        trailing: TextButton(
+                          onPressed: _revokingSessionIds.contains(sess.id)
+                              ? null
+                              : () => _revokeSession(sess),
+                          child: Text(_s.t('Отозвать', 'Revoke')),
+                        ),
+                      ),
+                  const Divider(),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: widget.onLogout,
+                        icon: const Icon(Icons.logout, size: 16),
+                        label: Text(
+                          _s.t('Выйти на этом устройстве', 'Sign out here'),
+                        ),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: widget.onLogoutAll,
+                        icon: const Icon(Icons.phonelink_erase, size: 16),
+                        label: Text(
+                          _s.t(
+                            'Выйти на всех устройствах',
+                            'Sign out everywhere',
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+
+            // 13. Резервное копирование
+            SectionCard(
+              icon: Icons.backup_outlined,
+              title: _s.t('Резервное копирование', 'Backup & Restore'),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (_backup != null) ...[
+                    Text(
+                      '${_s.t("Схема SQLite Core", "Core SQLite schema")}: v${_backup!.schemaVersion} · '
+                      '${_s.t("Писем", "Emails")}: ${_backup!.messagesCount} · '
+                      '${_s.t("Событий Outbox", "Outbox events")}: ${_backup!.outboxEvents} · '
+                      'DLQ: ${_backup!.deadJobs}',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    SelectableText(
+                      'CLI: ${_backup!.backupCommand}  |  ${_backup!.restoreCommand}',
+                      style: const TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 12,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  OutlinedButton.icon(
+                    onPressed: _exportBackupMetadata,
+                    icon: const Icon(Icons.download_outlined, size: 16),
+                    label: Text(
+                      _s.t(
+                        'Экспорт настроек и метаданных (без секретов)',
+                        'Export settings & metadata (no secrets)',
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+
+            // 14. Информация о приложении
+            SectionCard(
+              icon: Icons.info_outline,
+              title: _s.t('Информация о приложении', 'About & System Health'),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'AI Secretary v0.6.1 · ${_s.t("Сервер", "Server")}: ${widget.api.baseUrl}',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    _s.t(
+                      'Состояние бота и привязка аккаунта доступны в разделе Telegram.',
+                      'Check the Telegram section for bot status and account linking.',
+                    ),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  if (_systemStatus.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final entry in _systemStatus.entries)
+                          Pill(
+                            label: '${entry.key}: ${entry.value}',
+                            bg: statusColors(
+                              context,
+                              entry.value == 'ok' ||
+                                      entry.value == 'durable' ||
+                                      entry.value == 'enabled'
+                                  ? 'ok'
+                                  : (entry.value == 'unavailable'
+                                        ? 'error'
+                                        : 'neutral'),
+                            ).$1,
+                            fg: statusColors(
+                              context,
+                              entry.value == 'ok' ||
+                                      entry.value == 'durable' ||
+                                      entry.value == 'enabled'
+                                  ? 'ok'
+                                  : (entry.value == 'unavailable'
+                                        ? 'error'
+                                        : 'neutral'),
+                            ).$2,
+                          ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+    );
+  }
+
+  Future<void> _generateTelegramLink() async {
+    if (_tgBusy) return;
+    setState(() {
+      _tgBusy = true;
+      _tgError = null;
+    });
+    try {
+      final tok = await widget.api.createTelegramLinkToken();
+      final status = await widget.api.telegramStatus();
+      if (!mounted) return;
+      setState(() {
+        _pendingTgToken = tok;
+        if (status != null) _telegram = status;
+      });
+      _toast(
+        _s.t(
+          'Одноразовый код привязки создан (действует 10 мин)',
+          'One-time link code generated (valid 10 min)',
+        ),
+      );
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _tgError = e.message);
+    } finally {
+      if (mounted) setState(() => _tgBusy = false);
+    }
+  }
+
+  Future<void> _unlinkTelegram() async {
+    if (_tgBusy) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(_s.t('Отключить Telegram?', 'Disconnect Telegram?')),
+        content: Text(
+          _s.t(
+            'Текущая привязка и незавершённые команды бота будут немедленно отозваны.',
+            'Your current Telegram link and pending bot confirmations will be revoked immediately.',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(_s.cancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(_s.t('Отключить', 'Disconnect')),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() {
+      _tgBusy = true;
+      _tgError = null;
+    });
+    try {
+      await widget.api.unlinkTelegram();
+      final status = await widget.api.telegramStatus();
+      if (!mounted) return;
+      setState(() {
+        _pendingTgToken = null;
+        if (status != null) _telegram = status;
+      });
+      _toast(_s.t('Telegram отключён', 'Telegram disconnected'));
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _tgError = e.message);
+    } finally {
+      if (mounted) setState(() => _tgBusy = false);
+    }
+  }
+}

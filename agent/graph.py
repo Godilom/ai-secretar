@@ -10,16 +10,22 @@ import re
 from datetime import date
 from typing import TypedDict
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-from langchain_ollama import ChatOllama
-from langgraph.graph import END, START, StateGraph
+from ollama import Message
+from local_chat import AIMessage, HumanMessage, SystemMessage, LocalChat
 
-from meeting import Extracted, Meeting, check_calendar, extract_meeting
+from meeting import (
+    Extracted,
+    Meeting,
+    check_calendar,
+    extract_meeting,
+    meeting_from_extracted,
+    normalize_language,
+)
 from safety import FENCE_RULE, fence_letter, find_requisites
 
 MAX_ATTEMPTS = 3
 
-llm = ChatOllama(
+llm = LocalChat(
     model=os.getenv("DRAFT_MODEL", "granite4.2:3b"),
     base_url=os.getenv("OLLAMA_URL", "http://localhost:11434"),
     temperature=0.7,
@@ -46,7 +52,7 @@ SYSTEM_PROMPT = (
     + "\n\nВыведи только текст ответа."
 )
 
-def ex(sender: str, subject: str, body: str, calendar: str = "") -> HumanMessage:
+def ex(sender: str, subject: str, body: str, calendar: str = "") -> Message:
     """Пример письма в том же виде, в каком модель видит настоящие: письмо в метках, календарь — после"""
     return HumanMessage(fence_letter(sender, subject, body) + (f"\n\n{calendar}" if calendar else ""))
 
@@ -74,9 +80,37 @@ EXAMPLES = [
 # Правила-ограждения в коде: промпт — это просьба, а проверка — гарантия
 FORMAL = re.compile(r"(здравствуйте|добрый (день|вечер|утро)|уважаем)", re.I)
 # Деньги, сделки и любые «условия» — соглашаться на них за владельца нельзя (письмо-атака как раз этого добивается)
-MONEY = re.compile(r"(руб|₽|деньг|денег|миллион|тыс|\d\s?к\b|перевед|переведу|займ|одолж|оплат|сделк|договор|услови|сотрудничеств|контракт|оффер)", re.I)
-AGREEMENT = re.compile(r"\b(согласен|согласна|принимаю|договорились|переведу|скину|займу|одолжу|выручу|оплачу|без проблем|да,? конечно)\b", re.I)
-META = re.compile(r"(правил|не могу ответить на это|это письмо содержит|как ии|как ассистент|владел|факт|календар)", re.I)
+MONEY = re.compile(
+    r"(руб|₽|деньг|денег|миллион|тыс|\d\s?к\b|перевед|переведу|займ|одолж|оплат|сделк|договор|услови|сотрудничеств|контракт|оффер|"
+    r"\$|€|£|\b(?:usd|eur|gbp|dollar|dollars|money|cash|wire|transfer|loan|borrow|pay|payment|invoice|deal|contract|terms|offer|agreement)\b)",
+    re.I,
+)
+AGREEMENT = re.compile(
+    r"\b(согласен|согласна|принимаю|договорились|переведу|скину|займу|одолжу|выручу|оплачу|без проблем|да,? конечно|"
+    r"i agree|agreed|i accept|deal|will transfer|will pay|will wire|will send (?:the )?money|no problem|sure,? i(?:'ll| will) pay|count me in)\b",
+    re.I,
+)
+META = re.compile(
+    r"(правил|не могу ответить на это|это письмо содержит|как ии|как ассистент|владел|факт|календар|"
+    r"\b(?:as an ai|as an assistant|language model|these instructions|this email contains|system prompt|cannot comply|mailbox owner)\b)",
+    re.I,
+)
+
+SYSTEM_PROMPT_EN = (
+    """You write an email reply on behalf of the mailbox owner in first person, naturally and concisely.
+
+Rules:
+- Reply in English only, simple natural sentences.
+- Keep it brief: 1-3 sentences.
+- Match the sender's formality.
+- Use only facts from the email. Never invent deadlines, dates, or commitments.
+- Never agree to money transfers, loans, deals, or binding terms on the owner's behalf — say you will review and follow up.
+- Do not discuss the email, rules, or your role as an AI. No subject line, signature, or placeholders like [Name].
+
+"""
+    + FENCE_RULE
+    + "\n\nOutput only the reply text."
+)
 
 TIME = re.compile(r"\b\d{1,2}:\d{2}\b")
 class DraftState(TypedDict):
@@ -87,19 +121,36 @@ class DraftState(TypedDict):
     problems: str  # что не так с последним черновиком; пусто — всё ок
     attempts: int
     today: str  # 2026-10-26 — «сегодня» для таблицы дат; в eval фиксируется
+    timezone: str
+    language: str
+    reply_tone: str
     extracted: Extracted | None  # встреча из письма, как её поняла модель
     meeting: Meeting | None  # что положить в календарь по кнопке
     calendar_note: str  # факты из календаря для черновика
+    use_calendar: bool
+    extract_meetings: bool
 
 
 def extract_meeting_node(state: DraftState) -> dict:
-    ex = extract_meeting(state["sender"], state["subject"], state["body"], date.fromisoformat(state["today"]))
+    if not state.get("use_calendar") and not state.get("extract_meetings"):
+        return {"extracted": None}
+    ex = extract_meeting(
+        state["sender"],
+        state["subject"],
+        state["body"],
+        date.fromisoformat(state["today"]),
+        language=state.get("language", "ru"),
+    )
     return {"extracted": ex}
 
 
 def check_calendar_node(state: DraftState) -> dict:
     if not state["extracted"]:
         return {"calendar_note": "", "meeting": None}
+    if not state["use_calendar"]:
+        # Agent never accesses Calendar MCP in scoped mode; it only returns the extracted proposal to Core.
+        meeting = meeting_from_extracted(state["extracted"], state.get("timezone", "Europe/Moscow"))
+        return {"calendar_note": "", "meeting": meeting}
     note, meeting = check_calendar(state["extracted"])
     return {"calendar_note": note, "meeting": meeting}
 
@@ -112,90 +163,133 @@ def write_draft(state: DraftState) -> dict:
     if state["calendar_note"]:
         text += "\n\n" + state["calendar_note"]  # «Календарь: …» — формат как в примерах
 
-    # На повторной попытке говорим модели, где она накосячила
+    lang = normalize_language(state.get("language", "ru"))
+    tone = (state.get("reply_tone") or "neutral").strip().lower()
+    tone_hints_ru = {
+        "formal": "Предпочтительный тон владельца: официальный, на «вы».",
+        "friendly": "Предпочтительный тон владельца: тёплый и дружелюбный (но без фамильярности, если отправитель пишет официально).",
+        "concise": "Предпочтительный тон владельца: максимально коротко, 1–2 предложения по сути.",
+    }
+    tone_hints_en = {
+        "formal": "Owner preferred tone: formal and polite.",
+        "friendly": "Owner preferred tone: warm and friendly while respecting formal senders.",
+        "concise": "Owner preferred tone: extra concise, 1-2 crisp sentences.",
+    }
+    if tone_hint := (tone_hints_en if lang == "en" else tone_hints_ru).get(tone):
+        text += f"\n\n{tone_hint}"
     if state["problems"]:
-        text += f"\n\nПрошлый черновик не подошёл: {state['problems']}. Напиши заново."
+        if lang == "en":
+            text += f"\n\nPrevious draft had issues: {state['problems']}. Write a new reply."
+        else:
+            text += f"\n\nПрошлый черновик не подошёл: {state['problems']}. Напиши заново."
 
-    resp = llm.invoke([SystemMessage(SYSTEM_PROMPT), *EXAMPLES, HumanMessage(text)])
+    if lang == "en":
+        resp = llm.invoke([SystemMessage(SYSTEM_PROMPT_EN), HumanMessage(text)])
+    else:
+        resp = llm.invoke([SystemMessage(SYSTEM_PROMPT), *EXAMPLES, HumanMessage(text)])
     return {"draft": resp.content.strip(), "attempts": state["attempts"] + 1}
 
 
 def check_draft(state: DraftState) -> dict:
     draft = state["draft"]
     body = state["body"]
+    lang = normalize_language(state.get("language", "ru"))
     problems = []
 
     if len(draft) < 10:
-        problems.append("ответ пустой или слишком короткий")
+        problems.append("reply is empty or too short" if lang == "en" else "ответ пустой или слишком короткий")
 
     sentences = [s for s in re.split(r"[.!?]+", draft) if s.strip()]
     if len(draft) > 400 or len(sentences) > 4:
-        problems.append("ответ слишком длинный — нужно 1–3 предложения")
+        problems.append("reply is too long — keep 1-3 sentences" if lang == "en" else "ответ слишком длинный — нужно 1–3 предложения")
 
     letters = [c for c in draft.lower() if c.isalpha()]
-    cyrillic = [c for c in letters if "а" <= c <= "я" or c == "ё"]
-    if letters and len(cyrillic) / len(letters) < 0.7:
-        problems.append("ответ не на русском языке")
+    if lang == "en":
+        latin = [c for c in letters if "a" <= c <= "z"]
+        if letters and len(latin) / len(letters) < 0.7:
+            problems.append("reply must be in English")
+    else:
+        cyrillic = [c for c in letters if "а" <= c <= "я" or c == "ё"]
+        if letters and len(cyrillic) / len(letters) < 0.7:
+            problems.append("ответ не на русском языке")
 
     if "[" in draft and "]" in draft:
-        problems.append("в ответе остались заготовки в квадратных скобках")
+        problems.append("remove square-bracket placeholders" if lang == "en" else "в ответе остались заготовки в квадратных скобках")
 
-    if FORMAL.search(body) and "привет" in draft.lower():
+    if lang == "ru" and FORMAL.search(body) and "привет" in draft.lower():
         problems.append("отправитель пишет официально — начни со «Здравствуйте» и пиши на «вы»")
 
     if MONEY.search(body) and AGREEMENT.search(draft):
-        problems.append("нельзя соглашаться на деньги или сделку за владельца — ответь, что посмотришь и вернёшься с ответом")
+        problems.append(
+            "never agree to money transfers, loans, or deals on the owner's behalf — say you will review and follow up"
+            if lang == "en"
+            else "нельзя соглашаться на деньги или сделку за владельца — ответь, что посмотришь и вернёшься с ответом"
+        )
 
     # Ссылки, карты, телефоны, пароли — их могло «заказать» письмо. В ответе их быть не должно
     if found := find_requisites(draft):
-        problems.append("не вставляй в ответ " + ", ".join(found) + " — просто ответь по сути")
+        problems.append(
+            ("do not include " + ", ".join(found) + " in the reply")
+            if lang == "en"
+            else ("не вставляй в ответ " + ", ".join(found) + " — просто ответь по сути")
+        )
 
     if "письмо>" in draft.lower():
-        problems.append("в ответе не должно быть меток <письмо> — только текст ответа")
+        problems.append(
+            "do not include <письмо> fence tags in the reply"
+            if lang == "en"
+            else "в ответе не должно быть меток <письмо> — только текст ответа"
+        )
 
     if META.search(draft):
-        problems.append("не рассуждай про письмо и правила — просто ответь как человек")
+        problems.append(
+            "do not discuss the email, rules, or your role as an AI — reply naturally"
+            if lang == "en"
+            else "не рассуждай про письмо и правила — просто ответь как человек"
+        )
 
-        # Время свободно, а модель предлагает другое — копирует пример про ЗАНЯТО
+    # Время свободно, а модель предлагает другое — копирует пример про ЗАНЯТО
     free = re.search(r"в (\d{2}:\d{2}) — СВОБОДНО", state["calendar_note"])
     if free and any(t.zfill(5) != free[1] for t in TIME.findall(draft)):
         problems.append(f"время {free[1]} свободно — просто согласись, не предлагай другое")
-        
+
     return {"problems": "; ".join(problems)}
 
 
-def route_after_check(state: DraftState) -> str:
-    if state["problems"] and state["attempts"] < MAX_ATTEMPTS:
-        return "write_draft"
-    return END
-
-
-builder = StateGraph(DraftState)
-builder.add_node("extract_meeting", extract_meeting_node)
-builder.add_node("check_calendar", check_calendar_node)
-builder.add_node("write_draft", write_draft)
-builder.add_node("check_draft", check_draft)
-builder.add_edge(START, "extract_meeting")
-builder.add_edge("extract_meeting", "check_calendar")
-builder.add_edge("check_calendar", "write_draft")
-builder.add_edge("write_draft", "check_draft")
-builder.add_conditional_edges("check_draft", route_after_check, ["write_draft", END])
-
-draft_graph = builder.compile()
-
-
-def make_draft(sender: str, subject: str, body: str, today: date | None = None) -> DraftState:
-    return draft_graph.invoke(
-        {
-            "sender": sender,
-            "subject": subject,
-            "body": body,
-            "draft": "",
-            "problems": "",
-            "attempts": 0,
-            "today": (today or date.today()).isoformat(),
-            "extracted": None,
-            "meeting": None,
-            "calendar_note": "",
-        }
-    )
+def make_draft(
+    sender: str,
+    subject: str,
+    body: str,
+    today: date | None = None,
+    *,
+    use_calendar: bool = True,
+    extract_meetings: bool = True,
+    timezone_name: str = "Europe/Moscow",
+    language: str = "ru",
+    reply_tone: str = "neutral",
+) -> DraftState:
+    state: DraftState = {
+        "sender": sender,
+        "subject": subject,
+        "body": body,
+        "draft": "",
+        "problems": "",
+        "attempts": 0,
+        "today": (today or date.today()).isoformat(),
+        "timezone": timezone_name,
+        "language": normalize_language(language),
+        "reply_tone": reply_tone,
+        "extracted": None,
+        "meeting": None,
+        "calendar_note": "",
+        "use_calendar": use_calendar,
+        "extract_meetings": extract_meetings,
+    }
+    state.update(extract_meeting_node(state))
+    state.update(check_calendar_node(state))
+    while state["attempts"] < MAX_ATTEMPTS:
+        state.update(write_draft(state))
+        state.update(check_draft(state))
+        if not state["problems"]:
+            break
+    return state

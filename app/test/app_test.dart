@@ -1,3 +1,5 @@
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+
 import 'dart:async';
 import 'dart:convert';
 
@@ -7,6 +9,7 @@ import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:secretary_app/api.dart';
 import 'package:secretary_app/main.dart';
+import 'package:secretary_app/live.dart';
 import 'package:secretary_app/ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -14,7 +17,14 @@ import 'package:shared_preferences/shared_preferences.dart';
 class FakeGateway {
   final requests = <String>[];
   final hosts = <String>[];
+  final sendTokens = <String>[];
   bool failSend = false;
+  bool staleSendToken = false;
+  bool coreUnavailable = false;
+  bool failLogout = false;
+  bool failCalendar = false;
+  bool loggedOutOnServer = false;
+  final calendarEvents = <Map<String, dynamic>>[];
 
   // Лента событий: запрос «что нового?» висит, пока тест не вызовет push — как настоящий long polling
   final _events = <Map<String, dynamic>>[];
@@ -30,6 +40,9 @@ class FakeGateway {
   final emails = <int, Map<String, dynamic>>{
     7: {
       'uid': 7,
+      'id': 7,
+      'account_id': 11,
+      'revision': 1,
       'from': 'friend@mail.ru',
       'subject': 'Кино',
       'body': 'го завтра в кино в 15:00?',
@@ -69,16 +82,36 @@ class FakeGateway {
     requests.add('${req.method} $path');
     hosts.add('${req.url.host}:${req.url.port}');
 
+    if (coreUnavailable) {
+      throw http.ClientException('Connection refused');
+    }
+
     if (path == '/api/login') {
       final b = jsonDecode(req.body);
       return b['password'] == 'secret-password'
           ? _json({'token': 'tok', 'login': 'daniyal', 'expires_at': ''})
           : _json({'error': 'неверный логин или пароль'}, 401);
     }
-    if (req.headers['Authorization'] != 'Bearer tok') {
+    if (req.headers['Authorization'] != 'Bearer tok' || loggedOutOnServer) {
       return _json({'error': 'нужно войти'}, 401);
     }
-    if (path == '/api/me') return _json({'login': 'daniyal'});
+    if (path == '/api/logout') {
+      if (failLogout) {
+        return _json({'error': 'не удалось завершить сессию'}, 500);
+      }
+      loggedOutOnServer = true;
+      return http.Response('', 204);
+    }
+    if (path == '/api/settings') {
+      return http.Response(jsonEncode({'onboarding_completed': true}), 200);
+    }
+    if (path == '/api/me') {
+      return _json({
+        'login': 'daniyal',
+        'instance_id': 'fixture',
+        'owner_id': 1,
+      });
+    }
     if (path == '/api/events') {
       final after = int.tryParse(req.url.queryParameters['after'] ?? '');
       if (after == null) return _json({'events': [], 'last_id': _lastEventId});
@@ -90,6 +123,7 @@ class FakeGateway {
         'last_id': _lastEventId,
       });
     }
+    if (path == '/api/calendar') return _json({'events': calendarEvents});
     if (path == '/api/emails') return _json(emails.values.toList());
 
     final m = RegExp(r'^/api/emails/(\d+)(?:/(\w+))?$').firstMatch(path);
@@ -114,11 +148,49 @@ class FakeGateway {
           }
           e['status'] = 'drafting';
         case 'draft':
-          e['draft'] = jsonDecode(req.body)['draft'];
+          final input = jsonDecode(req.body) as Map<String, dynamic>;
+          if (input['expected_revision'] != null &&
+              input['expected_revision'] != e['revision']) {
+            return _json({'error': 'Черновик изменился'}, 409);
+          }
+          e['draft'] = input['draft'];
+          e['revision'] = ((e['revision'] as int?) ?? 1) + 1;
+        case 'preview':
+          final rev = (e['revision'] as int?) ?? 1;
+          final token = 'tok-${e['uid']}-r$rev';
+          return _json({
+            'message_id': e['uid'],
+            'account_id': e['account_id'] ?? 11,
+            'revision': rev,
+            'from': 'owner@example.invalid',
+            'to': e['from'],
+            'subject': 'Re: ${e['subject']}',
+            'draft': e['draft'],
+            'preview_token': token,
+          });
         case 'send':
+          final body = req.body.isEmpty
+              ? <String, dynamic>{}
+              : jsonDecode(req.body) as Map<String, dynamic>;
+          final got = body['preview_token'] as String? ?? '';
+          final expected = 'tok-${e['uid']}-r${(e['revision'] as int?) ?? 1}';
+          sendTokens.add(got);
+          if (staleSendToken || got != expected) {
+            return _json({
+              'error': 'письмо или черновик изменились, обновите предпросмотр',
+            }, 409);
+          }
           e['status'] = failSend ? 'sending' : 'sent';
         case 'not_spam':
           e['status'] = 'pending';
+        case 'calendar':
+          if (failCalendar) {
+            return _json({
+              'error': 'конфликт времени с существующими событиями календаря',
+              'code': 'calendar_conflict',
+            }, 409);
+          }
+          e['calendar_event_id'] = 'cal-evt-1';
       }
       return _json(e, m[2] == null || m[2] == 'draft' ? 200 : 202);
     }
@@ -127,7 +199,10 @@ class FakeGateway {
 }
 
 void main() {
-  setUp(() => SharedPreferences.setMockInitialValues({}));
+  setUp(() {
+    FlutterSecureStorage.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({});
+  });
 
   testWidgets('вход → список → письмо → черновик → правка → отправка', (
     tester,
@@ -135,7 +210,7 @@ void main() {
     final gw = FakeGateway();
     await tester.pumpWidget(
       SecretaryApp(
-        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
       ),
     );
     await tester.pumpAndSettle();
@@ -155,8 +230,10 @@ void main() {
     await tester.pumpAndSettle();
 
     // Токен запомнился — после перезапуска входить заново не нужно
-    final prefs = await SharedPreferences.getInstance();
-    expect(prefs.getString('session_token'), 'tok');
+    expect(
+      await const FlutterSecureStorage().read(key: 'session_token'),
+      'tok',
+    );
 
     // «Ждут решения»: только «Кино», мошенническое письмо уже отправлено и скрыто
     expect(find.text('Кино'), findsOneWidget);
@@ -199,15 +276,23 @@ void main() {
       'Привет! Давай в 15:30.',
       reason: 'сначала сохраняется правка',
     );
+    expect(find.textContaining('От: owner@example.invalid'), findsNothing);
     expect(
       gw.requests.indexOf('POST /api/emails/7/draft') <
+          gw.requests.indexOf('GET /api/emails/7/preview'),
+      isTrue,
+    );
+    expect(
+      gw.requests.indexOf('GET /api/emails/7/preview') <
           gw.requests.indexOf('POST /api/emails/7/send'),
       isTrue,
     );
+    expect(gw.sendTokens, ['tok-7-r2']);
     expect(find.text('Отправлено'), findsOneWidget);
   });
 
   testWidgets('отправка упала — приложение об этом говорит', (tester) async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({'session_token': 'tok'});
     final gw = FakeGateway()..failSend = true;
     gw.emails[7]!
@@ -215,7 +300,7 @@ void main() {
       ..['draft'] = 'Давай в 15:00';
     await tester.pumpWidget(
       SecretaryApp(
-        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
       ),
     );
     await tester.pumpAndSettle();
@@ -241,12 +326,13 @@ void main() {
   testWidgets('подозрительное письмо: главная кнопка — «Отклонить»', (
     tester,
   ) async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({'session_token': 'tok'});
     final gw = FakeGateway();
     gw.emails[8]!['status'] = 'pending';
     await tester.pumpWidget(
       SecretaryApp(
-        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
       ),
     );
     await tester.pumpAndSettle();
@@ -262,7 +348,7 @@ void main() {
     final gw = FakeGateway();
     await tester.pumpWidget(
       SecretaryApp(
-        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
       ),
     );
     await tester.pumpAndSettle();
@@ -271,7 +357,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.enterText(
       find.widgetWithText(TextField, 'Адрес сервера'),
-      '192.168.0.10:8080/',
+      'https://192.168.0.10:8080/',
     );
     await tester.enterText(find.widgetWithText(TextField, 'Логин'), 'daniyal');
     await tester.enterText(
@@ -283,18 +369,19 @@ void main() {
 
     expect(gw.hosts.first, '192.168.0.10:8080');
     final prefs = await SharedPreferences.getInstance();
-    expect(prefs.getString('server_url'), 'http://192.168.0.10:8080');
+    expect(prefs.getString('server_url'), 'https://192.168.0.10:8080');
     expect(find.text('Входящие'), findsOneWidget);
   });
 
   testWidgets('новое письмо появляется сразу, с плашкой «Открыть»', (
     tester,
   ) async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({'session_token': 'tok'});
     final gw = FakeGateway();
     await tester.pumpWidget(
       SecretaryApp(
-        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
       ),
     );
     await tester.pumpAndSettle();
@@ -349,6 +436,7 @@ void main() {
   testWidgets('спам: видно причину, «Не спам» возвращает письмо', (
     tester,
   ) async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({'session_token': 'tok'});
     final gw = FakeGateway();
     gw.emails[10] = {
@@ -363,7 +451,7 @@ void main() {
     };
     await tester.pumpWidget(
       SecretaryApp(
-        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
       ),
     );
     await tester.pumpAndSettle();
@@ -387,17 +475,540 @@ void main() {
   });
 
   testWidgets('сессия протухла — назад на экран входа', (tester) async {
+    FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({'session_token': 'old-token'});
     final gw = FakeGateway();
     await tester.pumpWidget(
       SecretaryApp(
-        api: ApiClient(httpClient: gw.client, baseUrl: 'http://gw'),
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
       ),
     );
     await tester.pumpAndSettle();
 
     expect(find.text('Войти'), findsOneWidget);
-    final prefs = await SharedPreferences.getInstance();
-    expect(prefs.getString('session_token'), isNull);
+    expect(
+      await const FlutterSecureStorage().read(key: 'session_token'),
+      isNull,
+    );
   });
+
+  testWidgets('предпросмотр показывает отправителя и передаёт preview_token', (
+    tester,
+  ) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({'session_token': 'tok'});
+    final gw = FakeGateway()..staleSendToken = true;
+    gw.emails[7]!
+      ..['status'] = 'draft_ready'
+      ..['draft'] = 'Согласовано';
+    await tester.pumpWidget(
+      SecretaryApp(
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Кино'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Отправить'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('От: owner@example.invalid'), findsOneWidget);
+    expect(find.textContaining('Кому: friend@mail.ru'), findsOneWidget);
+    expect(find.textContaining('Тема: Re: Кино'), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(FilledButton, 'Отправить').last);
+    await tester.pumpAndSettle();
+
+    expect(gw.sendTokens, ['tok-7-r1']);
+    expect(
+      find.text('письмо или черновик изменились, обновите предпросмотр'),
+      findsOneWidget,
+    );
+    expect(gw.emails[7]!['status'], 'draft_ready');
+    await tester.pump(const Duration(seconds: 5));
+  });
+  testWidgets('конфликт сохранения оставляет локальный черновик', (
+    tester,
+  ) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({'session_token': 'tok'});
+    final gw = FakeGateway();
+    gw.emails[7]!
+      ..['status'] = 'draft_ready'
+      ..['draft'] = 'Исходный черновик';
+    await tester.pumpWidget(
+      SecretaryApp(
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Кино'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Исходный черновик'),
+      'Моя правка',
+    );
+    gw.emails[7]!
+      ..['revision'] = 2
+      ..['draft'] = 'Правка второго клиента';
+    await tester.tap(find.text('Отправить'));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(TextField, 'Моя правка'), findsOneWidget);
+    expect(gw.emails[7]!['draft'], 'Правка второго клиента');
+    expect(gw.requests, isNot(contains('GET /api/emails/7/preview')));
+    expect(gw.sendTokens, isEmpty);
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets(
+    'временная недоступность Core сохраняет локальную сессию и восстанавливается',
+    (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({'session_token': 'tok'});
+      final gw = FakeGateway()..coreUnavailable = true;
+      final api = ApiClient(httpClient: gw.client, baseUrl: 'https://gw');
+      await tester.pumpWidget(SecretaryApp(api: api));
+      await tester.pumpAndSettle();
+
+      // Сессия НЕ удалена из-за сетевого сбоя, показан экран недоступности
+      expect(find.text('Сервер временно недоступен'), findsOneWidget);
+      expect(find.text('Войти'), findsNothing);
+      expect(
+        await const FlutterSecureStorage().read(key: 'session_token'),
+        'tok',
+      );
+      expect(api.token, 'tok');
+
+      // Core вернулся — повторное подключение открывает входящие без повторного входа
+      gw.coreUnavailable = false;
+      await tester.tap(find.text('Повторить подключение'));
+      await tester.pumpAndSettle();
+      expect(find.text('Входящие'), findsOneWidget);
+      expect(find.text('Кино'), findsOneWidget);
+    },
+  );
+
+  testWidgets('ошибка серверного logout не удаляет сессию и не скрывает сбой', (
+    tester,
+  ) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({'session_token': 'tok'});
+    final gw = FakeGateway()..failLogout = true;
+    final api = ApiClient(httpClient: gw.client, baseUrl: 'https://gw');
+    await tester.pumpWidget(SecretaryApp(api: api));
+    await tester.pumpAndSettle();
+
+    // Нажимаем выход и подтверждаем
+    await tester.tap(find.byIcon(Icons.logout));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Выйти'));
+    await tester.pumpAndSettle();
+
+    // Сервер вернул 500 — локальная сессия сохранена, показан диалог о неподтверждённом выходе
+    expect(find.text('Выход не подтверждён сервером'), findsOneWidget);
+    expect(find.textContaining('оставаться активной'), findsOneWidget);
+    expect(
+      await const FlutterSecureStorage().read(key: 'session_token'),
+      'tok',
+    );
+    expect(api.token, 'tok');
+
+    // Сервер починился — повторный выход подтверждён и очищает локальную сессию
+    gw.failLogout = false;
+    await tester.tap(find.widgetWithText(FilledButton, 'Повторить выход'));
+    await tester.pumpAndSettle();
+    expect(find.text('Войти'), findsOneWidget);
+    expect(
+      await const FlutterSecureStorage().read(key: 'session_token'),
+      isNull,
+    );
+    expect(api.token, isNull);
+    expect(gw.loggedOutOnServer, isTrue);
+  });
+
+  test(
+    'таймаут HTTP-запроса классифицируется как временный сетевой сбой',
+    () async {
+      final stalled = MockClient((_) => Completer<http.Response>().future);
+      final api = ApiClient(
+        httpClient: stalled,
+        baseUrl: 'https://gw',
+        requestTimeout: const Duration(milliseconds: 50),
+      )..token = 'tok';
+
+      await expectLater(
+        api.me(),
+        throwsA(
+          isA<ApiException>()
+              .having((e) => e.kind, 'kind', ApiErrorKind.timeout)
+              .having((e) => e.isTransientNetwork, 'isTransientNetwork', isTrue)
+              .having((e) => e.isUnauthorized, 'isUnauthorized', isFalse),
+        ),
+      );
+      expect(api.token, 'tok');
+    },
+  );
+
+  testWidgets('ошибка добавления в календарь не показывает ложный успех', (
+    tester,
+  ) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({'session_token': 'tok'});
+    final gw = FakeGateway()..failCalendar = true;
+    gw.emails[7]!
+      ..['status'] = 'draft_ready'
+      ..['draft'] = 'Давай в 15:00'
+      ..['meeting_title'] = 'Кино'
+      ..['meeting_start'] = '2026-11-17 15:00'
+      ..['meeting_end'] = '2026-11-17 16:00';
+    await tester.pumpWidget(
+      SecretaryApp(
+        api: ApiClient(httpClient: gw.client, baseUrl: 'https://gw'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Кино'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('В календарь'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('конфликт времени'), findsOneWidget);
+    expect(find.text('Добавлено в календарь'), findsNothing);
+    expect(find.text('✅ Уже в календаре'), findsNothing);
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets(
+    'экран календаря показывает ошибку обновления после загрузки и восстанавливается',
+    (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({'session_token': 'tok'});
+      final gw = FakeGateway();
+      gw.calendarEvents.add({
+        'id': 'ev-1',
+        'title': 'Созвон команды',
+        'start': '2026-11-17 15:00',
+        'end': '2026-11-17 16:00',
+        'weekday': 'вторник',
+      });
+      final api = ApiClient(httpClient: gw.client, baseUrl: 'https://gw');
+      await tester.pumpWidget(SecretaryApp(api: api));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byIcon(Icons.calendar_month_outlined));
+      await tester.pumpAndSettle();
+      expect(find.text('Созвон команды'), findsOneWidget);
+
+      // Core временно недоступен при обновлении календаря:
+      // ранее загруженные события сохраняются, а сверху появляется баннер ошибки.
+      gw.coreUnavailable = true;
+      await tester.tap(find.byIcon(Icons.refresh));
+      await tester.pumpAndSettle();
+      expect(find.text('Созвон команды'), findsOneWidget);
+      expect(find.byIcon(Icons.cloud_off), findsOneWidget);
+      expect(find.text('Повторить'), findsOneWidget);
+
+      // Core вернулся — повторное обновление снимает баннер ошибки.
+      gw.coreUnavailable = false;
+      await tester.tap(find.text('Повторить'));
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.cloud_off), findsNothing);
+      expect(find.text('Созвон команды'), findsOneWidget);
+    },
+  );
+
+  testWidgets('просроченная сессия (401) при старте очищается ровно один раз', (
+    tester,
+  ) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({'session_token': 'expired-tok'});
+    final gw = FakeGateway();
+    final api = ApiClient(httpClient: gw.client, baseUrl: 'https://gw');
+    var unauthorizedCallbacks = 0;
+    await tester.pumpWidget(SecretaryApp(api: api));
+    final originalHandler = api.onUnauthorized;
+    api.onUnauthorized = () {
+      unauthorizedCallbacks++;
+      originalHandler?.call();
+    };
+    await tester.pumpAndSettle();
+
+    expect(find.text('Войти'), findsOneWidget);
+    expect(
+      await const FlutterSecureStorage().read(key: 'session_token'),
+      isNull,
+    );
+    expect(api.token, isNull);
+    expect(unauthorizedCallbacks, 0);
+  });
+
+  testWidgets(
+    'переключение пользователей очищает письма и календарь предыдущего владельца',
+    (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({});
+      var activeUser = 'alice';
+      final client = MockClient((req) async {
+        final path = req.url.path;
+        if (path == '/api/login') {
+          final body = jsonDecode(req.body) as Map<String, dynamic>;
+          activeUser = body['login'] as String;
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'token': 'tok-$activeUser',
+                'login': activeUser,
+                'expires_at': '',
+              }),
+            ),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        final auth = req.headers['Authorization'] ?? '';
+        if (path == '/api/logout') {
+          return http.Response('', 204);
+        }
+        if (path == '/api/settings') {
+          return http.Response(jsonEncode({'onboarding_completed': true}), 200);
+        }
+        if (path == '/api/me') {
+          final user = auth.replaceFirst('Bearer tok-', '');
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'login': user,
+                'instance_id': 'fixture',
+                'owner_id': 1,
+              }),
+            ),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (path == '/api/events') {
+          return http.Response.bytes(
+            utf8.encode(jsonEncode({'events': [], 'last_id': 0})),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (path == '/api/emails') {
+          final isAlice = auth == 'Bearer tok-alice';
+          final list = [
+            {
+              'uid': isAlice ? 101 : 202,
+              'id': isAlice ? 101 : 202,
+              'account_id': isAlice ? 1 : 2,
+              'revision': 1,
+              'from': isAlice ? 'a@example.invalid' : 'b@example.invalid',
+              'subject': isAlice ? 'Секрет Алисы' : 'Секрет Боба',
+              'body': isAlice ? 'Только для Алисы' : 'Только для Боба',
+              'received_at': '2026-11-16T10:00:00+03:00',
+              'urgency': 'высокая',
+              'suggested_action': '',
+              'status': 'pending',
+              'draft': '',
+              'suspicious': false,
+              'suspicion_reason': '',
+              'meeting_title': '',
+              'meeting_start': '',
+              'meeting_end': '',
+              'calendar_note': '',
+              'calendar_event_id': '',
+            },
+          ];
+          return http.Response.bytes(
+            utf8.encode(jsonEncode(list)),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (path == '/api/calendar') {
+          final isAlice = auth == 'Bearer tok-alice';
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'events': [
+                  {
+                    'id': isAlice ? 'ev-a' : 'ev-b',
+                    'title': isAlice ? 'Встреча Алисы' : 'Встреча Боба',
+                    'start': '2026-11-17 10:00',
+                    'end': '2026-11-17 11:00',
+                    'weekday': 'вторник',
+                  },
+                ],
+              }),
+            ),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response('', 404);
+      });
+
+      final api = ApiClient(httpClient: client, baseUrl: 'https://gw');
+      await tester.pumpWidget(SecretaryApp(api: api));
+      await tester.pumpAndSettle();
+
+      // Вход как Alice -> видит только письмо Алисы
+      await tester.enterText(find.byType(TextField).at(0), 'alice');
+      await tester.enterText(find.byType(TextField).at(1), 'secret-password');
+      await tester.tap(find.text('Войти'));
+      await tester.pumpAndSettle();
+      expect(find.text('Секрет Алисы'), findsOneWidget);
+      expect(find.text('Секрет Боба'), findsNothing);
+
+      // Выход Alice -> вход Bob -> видит только письмо и календарь Боба
+      await tester.tap(find.byIcon(Icons.logout));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Выйти'));
+      await tester.pumpAndSettle();
+      expect(find.text('Войти'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField).at(0), 'bob');
+      await tester.enterText(find.byType(TextField).at(1), 'secret-password');
+      await tester.tap(find.text('Войти'));
+      await tester.pumpAndSettle();
+      expect(find.text('Секрет Боба'), findsOneWidget);
+      expect(find.text('Секрет Алисы'), findsNothing);
+
+      await tester.tap(find.byIcon(Icons.calendar_month_outlined));
+      await tester.pumpAndSettle();
+      expect(find.text('Встреча Боба'), findsOneWidget);
+      expect(find.text('Встреча Алисы'), findsNothing);
+    },
+  );
+  test('durable cursor resumes per owner and acknowledges events', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    FlutterSecureStorage.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({
+      'events_cursor|https://gw|alice': 1,
+      'events_cursor|https://gw|bob': 99,
+    });
+    final cursors = <String?>[];
+    final acks = <int>[];
+    final acknowledged = Completer<void>();
+    final mock = MockClient((req) async {
+      if (req.url.path == '/api/events/ack') {
+        acks.add(jsonDecode(req.body)['after'] as int);
+        if (!acknowledged.isCompleted) acknowledged.complete();
+        return http.Response('', 204);
+      }
+      final after = req.url.queryParameters['after'];
+      cursors.add(after);
+      final events = after == '1'
+          ? [
+              {'id': 2, 'uid': 7, 'type': 'message.received'},
+              {'id': 3, 'uid': 7, 'type': 'message.draft_ready'},
+            ]
+          : [];
+      return http.Response(
+        jsonEncode({'events': events, 'last_id': 3, 'durable': true}),
+        200,
+      );
+    });
+    final api = ApiClient(httpClient: mock, baseUrl: 'https://gw');
+    final live = LiveUpdates(api, login: 'alice');
+    final seen = <int>[];
+    final sub = live.stream.listen((e) => seen.add(e.id));
+    live.start();
+    try {
+      await acknowledged.future.timeout(const Duration(seconds: 4));
+      expect(cursors, contains('1'));
+      expect(seen, [2, 3]);
+      expect(acks, [3]);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getInt('events_cursor|https://gw|alice'), 3);
+      expect(prefs.getInt('events_cursor|https://gw|bob'), 99);
+    } finally {
+      live.stop();
+      await sub.cancel();
+      live.dispose();
+    }
+  });
+
+  test(
+    'persisted pending ACK is flushed after transient failure and restart',
+    () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      FlutterSecureStorage.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({
+        'events_cursor|https://gw|alice': 1,
+      });
+      var failAck = true;
+      final acks = <int>[];
+      final firstAckAttempted = Completer<void>();
+      final secondAckSucceeded = Completer<void>();
+      final mock = MockClient((req) async {
+        if (req.url.path == '/api/events/ack') {
+          final after = jsonDecode(req.body)['after'] as int;
+          if (failAck) {
+            if (!firstAckAttempted.isCompleted) firstAckAttempted.complete();
+            return http.Response(
+              jsonEncode({'error': 'temporary outage'}),
+              503,
+            );
+          }
+          acks.add(after);
+          if (!secondAckSucceeded.isCompleted) secondAckSucceeded.complete();
+          return http.Response('', 204);
+        }
+        final after = req.url.queryParameters['after'];
+        final events = after == '1'
+            ? [
+                {'id': 2, 'uid': 7, 'type': 'message.received'},
+              ]
+            : [];
+        return http.Response(
+          jsonEncode({'events': events, 'last_id': 2, 'durable': true}),
+          200,
+        );
+      });
+
+      // Session 1: receives event 2, ACK fails with 503, then client stops (simulated reload/restart).
+      final api1 = ApiClient(httpClient: mock, baseUrl: 'https://gw');
+      final live1 = LiveUpdates(api1, login: 'alice');
+      final seen1 = <int>[];
+      final sub1 = live1.stream.listen((e) => seen1.add(e.id));
+      live1.start();
+      try {
+        await firstAckAttempted.future.timeout(const Duration(seconds: 4));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      } finally {
+        live1.stop();
+        await sub1.cancel();
+        live1.dispose();
+      }
+      expect(seen1, [2]);
+      final prefsAfterCrash = await SharedPreferences.getInstance();
+      expect(prefsAfterCrash.getInt('events_cursor|https://gw|alice'), 2);
+      expect(prefsAfterCrash.getInt('events_ack_pending|https://gw|alice'), 2);
+
+      // Session 2: Core recovers, new LiveUpdates instance flushes persisted ACK without duplicating event 2.
+      failAck = false;
+      final api2 = ApiClient(httpClient: mock, baseUrl: 'https://gw');
+      final live2 = LiveUpdates(api2, login: 'alice');
+      final seen2 = <int>[];
+      final sub2 = live2.stream.listen((e) => seen2.add(e.id));
+      live2.start();
+      try {
+        await secondAckSucceeded.future.timeout(const Duration(seconds: 4));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(acks, [2]);
+        expect(seen2, isEmpty);
+        final prefsAfterAck = await SharedPreferences.getInstance();
+        expect(
+          prefsAfterAck.getInt('events_ack_pending|https://gw|alice'),
+          isNull,
+        );
+      } finally {
+        live2.stop();
+        await sub2.cancel();
+        live2.dispose();
+      }
+    },
+  );
 }
