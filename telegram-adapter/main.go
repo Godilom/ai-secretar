@@ -215,10 +215,11 @@ func runAdapter() error {
 	}
 
 	// Background loop 1: Telegram long-polling with exponential backoff & retry_after.
+	var pollerGuard atomic.Bool
 	var loops sync.WaitGroup
 	loops.Go(func() {
 		defer pollingStopped.Store(true)
-		runUpdatePoller(ctx, db, tgClient, bot, cfg.PollTimeout)
+		runSingleUpdatePoller(ctx, &pollerGuard, db, tgClient, bot, cfg.PollTimeout)
 	})
 
 	// Background loop 2: Core outbox sync & notification delivery worker + SQLite retention.
@@ -247,6 +248,19 @@ func runAdapter() error {
 		_ = srv.Shutdown(shCtx)
 		return nil
 	}
+}
+
+// runSingleUpdatePoller guarantees at most one active getUpdates loop per adapter instance.
+func runSingleUpdatePoller(ctx context.Context, guard *atomic.Bool, db *sql.DB, tg *TelegramClient, bot *BotHandler, pollTimeout int) bool {
+	if guard != nil && !guard.CompareAndSwap(false, true) {
+		log.Print("telegram duplicate polling loop prevented")
+		return false
+	}
+	if guard != nil {
+		defer guard.Store(false)
+	}
+	runUpdatePoller(ctx, db, tg, bot, pollTimeout)
+	return true
 }
 
 func runUpdatePoller(ctx context.Context, db *sql.DB, tg *TelegramClient, bot *BotHandler, pollTimeout int) {

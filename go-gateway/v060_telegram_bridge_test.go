@@ -240,6 +240,22 @@ func TestV060TelegramBridgeAuthLinkingIsolationAndSendSafety(t *testing.T) {
 		}
 	}
 
+	// 5b. Minimal email text privacy: detail endpoint must never send full body (>240 runes + ellipsis).
+	longBody := strings.Repeat("CONFIDENTIAL_TEXT_BLOCK ", 80)
+	migrationExec(t, database, `UPDATE messages SET body=? WHERE id=801`, longBody)
+	rDet := httptest.NewRecorder()
+	handler.ServeHTTP(rDet, signedTGRequest(t, tgKey, http.MethodGet, "/api/internal/telegram/emails/801", nil, []string{tgScopeRead}, bind1, 1001, 1001, ""))
+	if rDet.Code != 200 {
+		t.Fatalf("detail failed: %d %s", rDet.Code, rDet.Body.String())
+	}
+	var detOut struct {
+		BodyPreview string `json:"body_preview"`
+	}
+	_ = json.Unmarshal(rDet.Body.Bytes(), &detOut)
+	if len([]rune(detOut.BodyPreview)) > 245 {
+		t.Fatalf("body_preview leaked excessive email text (%d runes): %s", len([]rune(detOut.BodyPreview)), detOut.BodyPreview)
+	}
+
 	// 6. Preview -> Flutter draft edit invalidates old preview_token!
 	rPrev := httptest.NewRecorder()
 	handler.ServeHTTP(rPrev, signedTGRequest(t, tgKey, http.MethodGet, "/api/internal/telegram/emails/801/preview", nil, []string{tgScopeSend}, bind1, 1001, 1001, ""))

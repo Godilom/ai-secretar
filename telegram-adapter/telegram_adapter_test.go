@@ -536,7 +536,7 @@ func TestBotIsolationDedupCallbacksPreviewSendOutboxAckAnd429(t *testing.T) {
 	if !ok {
 		t.Fatal("expected active binding for Alice")
 	}
-	if err := bot.sendPreviewForConfirm(context.Background(), bind1, 501); err != nil {
+	if err := bot.sendPreviewForConfirm(context.Background(), bind1, 501, "waiting", 0); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(mockTG.lastSentText(), "<script>") {
@@ -564,7 +564,7 @@ func TestBotIsolationDedupCallbacksPreviewSendOutboxAckAnd429(t *testing.T) {
 	}
 
 	// Cancellation must invalidate the original confirmation, even on the old keyboard.
-	if err := bot.sendPreviewForConfirm(context.Background(), bind1, 501); err != nil {
+	if err := bot.sendPreviewForConfirm(context.Background(), bind1, 501, "waiting", 0); err != nil {
 		t.Fatal(err)
 	}
 	var cancel, confirm string

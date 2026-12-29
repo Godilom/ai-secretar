@@ -163,6 +163,36 @@ func formatMinimalNotification(lang string, ev CoreOutboxEvent) string {
 	return b.String()
 }
 
+func (w *OutboxWorker) getAckedCursor(ctx context.Context, bindingID string) int64 {
+	var raw string
+	if err := w.DB.QueryRowContext(ctx, `SELECT value FROM adapter_state WHERE key=?`, "acked_cursor:"+bindingID).Scan(&raw); err != nil {
+		return 0
+	}
+	var v int64
+	_, _ = fmt.Sscanf(raw, "%d", &v)
+	return v
+}
+
+func (w *OutboxWorker) setAckedCursor(ctx context.Context, bindingID string, cursor int64) {
+	_, _ = w.DB.ExecContext(ctx, `INSERT INTO adapter_state(key,value,updated_at) VALUES(?,?,?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+		"acked_cursor:"+bindingID, fmt.Sprintf("%d", cursor), w.now().Unix())
+}
+
+func (w *OutboxWorker) deactivateRevokedBinding(ctx context.Context, bindingID string) {
+	nowUnix := w.now().Unix()
+	tx, err := w.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	_, _ = tx.ExecContext(ctx, `UPDATE adapter_bindings SET active=0, updated_at=? WHERE binding_id=?`, nowUnix, bindingID)
+	_, _ = tx.ExecContext(ctx, `DELETE FROM callback_tokens WHERE binding_id=?`, bindingID)
+	_, _ = tx.ExecContext(ctx, `DELETE FROM adapter_state WHERE key IN (?, ?)`, "nav:"+bindingID, "acked_cursor:"+bindingID)
+	_, _ = tx.ExecContext(ctx, `UPDATE notification_deliveries SET status='dead', last_error='binding_revoked', updated_at=? WHERE binding_id=? AND status='pending'`, nowUnix, bindingID)
+	_ = tx.Commit()
+}
+
 // PollOnce polls Core's durable outbox for every active binding, durably saves
 // notifications to adapter SQLite FIRST, and ONLY THEN sends ACK to Core!
 func (w *OutboxWorker) PollOnce(ctx context.Context) error {
@@ -192,18 +222,21 @@ func (w *OutboxWorker) PollOnce(ctx context.Context) error {
 		resp, err := w.Core.PollEvents(ctx, it.bind, it.cursor, 50)
 		if err != nil {
 			if isCoreUnauthorized(err) {
-				_, _ = w.DB.ExecContext(ctx, `UPDATE adapter_bindings SET active=0, updated_at=? WHERE binding_id=?`, w.now().Unix(), it.bind.BindingID)
-				_, _ = w.DB.ExecContext(ctx, `DELETE FROM callback_tokens WHERE binding_id=?`, it.bind.BindingID)
+				w.deactivateRevokedBinding(ctx, it.bind.BindingID)
 			}
 			continue
 		}
 		if len(resp.Events) == 0 && resp.LastID <= it.cursor {
-			if it.cursor > 0 {
-				if err := w.Core.AckEvents(ctx, it.bind, it.cursor); err != nil {
-					continue
+			// Retry ACK ONLY if local cursor exceeds last confirmed ACK (no redundant idle ACKs).
+			if it.cursor > 0 && w.getAckedCursor(ctx, it.bind.BindingID) < it.cursor {
+				if err := w.Core.AckEvents(ctx, it.bind, it.cursor); err == nil {
+					w.setAckedCursor(ctx, it.bind.BindingID, it.cursor)
 				}
 			}
 			continue
+		}
+		if resp.ResyncRequired {
+			log.Printf("telegram outbox resync observed for binding=%s cursor=%d->%d", it.bind.BindingID[:min(8, len(it.bind.BindingID))], it.cursor, resp.LastID)
 		}
 
 		// Persist notifications + new cursor atomically BEFORE ACKing Core!
@@ -221,31 +254,36 @@ func (w *OutboxWorker) PollOnce(ctx context.Context) error {
 			if !ev.Important {
 				continue
 			}
+			notifText := safeHTMLMessage(formatMinimalNotification(it.bind.Language, ev), it.bind.Language)
 			if pendingCount >= maxPendingNotificationsPerBinding {
 				// Bounded queue: stop enqueueing excess notifications; mark dead for audit.
 				if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO notification_deliveries(binding_id, core_event_id, event_uuid, chat_id, text, buttons_json, status, attempts, next_attempt_at, last_error, created_at, updated_at)
 					VALUES(?, ?, ?, ?, ?, '[]', 'dead', 0, 0, 'queue_cap_exceeded', ?, ?)`,
-					it.bind.BindingID, ev.ID, ev.EventID, it.bind.TelegramChatID, formatMinimalNotification(it.bind.Language, ev), nowUnix, nowUnix); err != nil {
+					it.bind.BindingID, ev.ID, ev.EventID, it.bind.TelegramChatID, notifText, nowUnix, nowUnix); err != nil {
 					tx.Rollback()
 					return err
 				}
 				continue
 			}
 			var buttons [][]TGInlineButton
+			var row []TGInlineButton
 			if ev.AggregateType == "message" && ev.UID > 0 {
-				tok, tokErr := issueCallbackTokenTx(ctx, tx, it.bind, "email_view", map[string]any{"id": ev.UID}, 24*time.Hour, nowUnix)
-				if tokErr == nil {
-					label := "Открыть письмо"
-					if strings.HasPrefix(strings.ToLower(it.bind.Language), "en") {
-						label = "Open email"
-					}
-					buttons = [][]TGInlineButton{{{Text: label, CallbackData: tok}}}
+				tok, tokErr := issueCallbackTokenTx(ctx, tx, it.bind, "email_view", map[string]any{"id": ev.UID, "cat": "waiting", "page": 0}, 24*time.Hour, nowUnix)
+				if tokErr == nil && tok != "" {
+					label := locText(it.bind.Language, "📧 Открыть письмо", "📧 Open email")
+					row = append(row, TGInlineButton{Text: label, CallbackData: tok})
 				}
+			}
+			if menuTok, mErr := issueCallbackTokenTx(ctx, tx, it.bind, "menu", map[string]any{}, 24*time.Hour, nowUnix); mErr == nil && menuTok != "" {
+				row = append(row, TGInlineButton{Text: locText(it.bind.Language, "🏠 Главное меню", "🏠 Main menu"), CallbackData: menuTok})
+			}
+			if len(row) > 0 {
+				buttons = append(buttons, row)
 			}
 			btnJSON, _ := json.Marshal(buttons)
 			res, insErr := tx.ExecContext(ctx, `INSERT OR IGNORE INTO notification_deliveries(binding_id, core_event_id, event_uuid, chat_id, text, buttons_json, status, attempts, next_attempt_at, last_error, created_at, updated_at)
 				VALUES(?, ?, ?, ?, ?, ?, 'pending', 0, ?, '', ?, ?)`,
-				it.bind.BindingID, ev.ID, ev.EventID, it.bind.TelegramChatID, formatMinimalNotification(it.bind.Language, ev), string(btnJSON), nowUnix, nowUnix, nowUnix)
+				it.bind.BindingID, ev.ID, ev.EventID, it.bind.TelegramChatID, notifText, string(btnJSON), nowUnix, nowUnix, nowUnix)
 			if insErr != nil {
 				tx.Rollback()
 				return insErr
@@ -266,6 +304,8 @@ func (w *OutboxWorker) PollOnce(ctx context.Context) error {
 		if resp.LastID > 0 {
 			if err := w.Core.AckEvents(ctx, it.bind, resp.LastID); err != nil {
 				log.Printf("telegram outbox ack deferred for binding=%s: %v", it.bind.BindingID[:min(8, len(it.bind.BindingID))], err)
+			} else {
+				w.setAckedCursor(ctx, it.bind.BindingID, resp.LastID)
 			}
 		}
 	}
@@ -314,10 +354,17 @@ func (w *OutboxWorker) DeliverPending(ctx context.Context) error {
 		if len(buttons) > 0 {
 			kb = &TGInlineKeyboard{InlineKeyboard: buttons}
 		}
-		// Validate against Core immediately before dispatch. Fail closed when Core is down.
+		// Validate against Core immediately before dispatch. Fail closed when Core is down,
+		// and immediately deactivate local binding on 401 Unauthorized.
 		ref := BindingRef{BindingID: it.bindingID, TelegramUserID: it.chatID, TelegramChatID: it.chatID}
 		live, authErr := w.Core.GetContext(ctx, ref)
-		if authErr != nil || live.BindingID != it.bindingID {
+		if authErr != nil {
+			if isCoreUnauthorized(authErr) {
+				w.deactivateRevokedBinding(ctx, it.bindingID)
+			}
+			continue
+		}
+		if live.BindingID != it.bindingID {
 			continue
 		}
 		// Persist the ambiguous state BEFORE the network write. A crash cannot cause a resend.

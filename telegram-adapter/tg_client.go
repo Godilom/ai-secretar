@@ -196,13 +196,19 @@ func (c *TelegramClient) callOnce(ctx context.Context, method string, payload an
 		if envelope.ErrorCode > 0 {
 			code = envelope.ErrorCode
 		}
+		// Telegram returns 400 "Bad Request: message is not modified" on idempotent repeat taps.
+		if method == "editMessageText" && code == http.StatusBadRequest &&
+			strings.Contains(strings.ToLower(envelope.Description), "message is not modified") {
+			c.setHealth(true, nil)
+			return nil
+		}
 		apiErr := TGAPIError{
 			StatusCode:  code,
 			Description: "request rejected",
 			RetryAfter:  retryAfter,
 			Uncertain:   sideEffect && code >= 500,
 		}
-		if code >= 400 || code == 0 {
+		if code == 0 || code == 401 || code == 409 || code == 429 || code >= 500 {
 			c.setHealth(false, apiErr)
 		} else {
 			c.setHealth(true, nil)

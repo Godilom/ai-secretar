@@ -828,6 +828,11 @@ func truncateRunes(s string, maxRunes int) string {
 	return string(r[:maxRunes]) + "…"
 }
 
+func compactSnippet(s string, maxRunes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	return truncateRunes(s, maxRunes)
+}
+
 func telegramEmailSummary(m scopedMessage, includeDetails bool) map[string]any {
 	out := map[string]any{
 		"id":               m.ID,
@@ -850,7 +855,8 @@ func telegramEmailSummary(m scopedMessage, includeDetails bool) map[string]any {
 		"attachment_count": m.AttachmentCount,
 	}
 	if includeDetails {
-		out["body_preview"] = truncateRunes(m.Body, 800)
+		// Minimize unencrypted email text sent to Telegram: short sanitized snippet only.
+		out["body_preview"] = compactSnippet(m.Body, 240)
 		out["draft"] = truncateRunes(m.Draft, 1500)
 		out["calendar_note"] = truncateRunes(m.CalendarNote, 200)
 	}
